@@ -11,7 +11,10 @@ temperature, and a rotary encoder sets the target.
 
 ## Features
 
-- PID temperature control with a time-proportional heater output
+- PID temperature control; the heater output is decided once per mains cycle
+  by a hardware timer, so the heater pulses are spread evenly
+- Web interface over WiFi: live temperature chart, event log, setpoint and
+  PID gains, password protected
 - Thermocouple input through a MAX31856 (type E selected in the sketch)
 - 128×64 SSD1306 OLED: large tip temperature, setpoint, heater-demand bar,
   cold-junction temperature and a "ready" indicator
@@ -25,7 +28,8 @@ temperature, and a rotary encoder sets the target.
   - latching over-temperature cutoff at 530 °C
   - thermal-runaway detection: a fault latches if the heater runs near full
     power and the tip does not warm up
-  - watchdog reset if the firmware hangs
+  - watchdog reset if the firmware hangs, and the heater stops by itself if
+    the main loop stalls for more than 0.5 s
 - Optional mode for tips whose thermocouple is wired in series with the heater
 
 ## Controls
@@ -45,10 +49,36 @@ temperature, and a rotary encoder sets the target.
 | Encoder A / B | 0 / 1 |
 | Push button (to GND) | 2 |
 | MAX31856 SDI / CLK / SDO / CS | 3 / 4 / 5 / 7 |
-| Heater driver output | 10 |
+| Heater driver output (MOC3041 LED, about 15 mA) | 10 |
 
-Fit a pull-down resistor on the heater driver input (MOSFET gate or SSR) so
-the heater stays off while the ESP32 is resetting or being flashed.
+The ST-801 heater runs on the 24 V AC secondary of its transformer through a
+series diode (positive half-waves only) and a BT137 triac. The triac is fired
+by a MOC3041 zero-crossing optotriac, which the ESP32 now drives in place of
+the original LM358 comparator. Because the MOC3041 only switches at a
+zero-crossing, the firmware decides per 20 ms mains cycle whether that cycle's
+pulse reaches the heater (pulse-density modulation from a hardware timer).
+
+Fit a pull-down resistor on the heater driver input so the heater stays off
+while the ESP32 is resetting or being flashed.
+
+## Web interface
+
+1. Copy `secrets.example.h` to `secrets.h` in the sketch folder.
+2. Fill in your WiFi network, an access-point password and a web login.
+   `secrets.h` is in `.gitignore`, so it never ends up on GitHub.
+3. Upload. The OLED shows the IP address for a few seconds once connected;
+   the station is also reachable at `http://st801.local`.
+
+If the station cannot join your network within 20 s after power-up, it starts
+its own access point `st801` (password `AP_PASSWORD`) at `http://192.168.4.1`
+until the next power cycle. Without a `secrets.h` the sketch builds without
+WiFi.
+
+The page shows the tip temperature, setpoint, heater output and fault status,
+a 10-minute chart and the event log, updated every second. You can set the
+temperature, switch the heater off, and change the PID gains (saved in the
+station). A latched fault can only be cleared with a long press on the station
+itself, not from the web.
 
 ## Building
 
@@ -60,6 +90,8 @@ Arduino IDE with the Arduino-ESP32 core and these libraries:
 - Adafruit BusIO
 
 Open `DigitalSolderPID_MAX31856_Claude.ino`, select your ESP32 board and upload.
+With WiFi enabled the firmware uses about 92% of the default 1.2 MB app
+partition; select **Tools → Partition Scheme → Huge APP** for more headroom.
 Set the thermocouple type in the sketch to match your tip before first use.
 
 ## Safety

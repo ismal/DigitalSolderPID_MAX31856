@@ -1,0 +1,145 @@
+#pragma once
+// Web interface for the ST-801 station. Self-contained (no CDN), so it also
+// works on the station's own access point without internet.
+
+static const char INDEX_HTML[] = R"HTML(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ST-801</title>
+<style>
+:root{color-scheme:dark}
+body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#eee}
+main{max-width:900px;margin:auto;padding:12px}
+h1{font-size:15px;font-weight:600;color:#888;margin:4px 0 8px}
+.row{display:flex;flex-wrap:wrap;gap:14px;align-items:center}
+.big{font-size:60px;font-weight:650;line-height:1;font-variant-numeric:tabular-nums}
+.card{background:#1b1b1b;border-radius:8px;padding:12px;margin:10px 0}
+.muted{color:#999;font-size:13px}
+.fault{color:#ff5a5a;font-weight:650}
+.ok{color:#5ad17a;font-weight:650}
+canvas{width:100%;height:260px;display:block;background:#0b0b0b;border-radius:6px}
+label{display:inline-flex;flex-direction:column;font-size:12px;color:#aaa;gap:3px}
+input{width:90px;padding:6px;background:#222;color:#eee;border:1px solid #444;border-radius:4px;font-size:15px}
+button{padding:8px 14px;border:0;border-radius:4px;background:#2d6cdf;color:#fff;font-size:14px;cursor:pointer}
+button.off{background:#b33}
+#log{font:12px ui-monospace,Consolas,monospace;white-space:pre-wrap;max-height:240px;overflow:auto;background:#0b0b0b;padding:8px;border-radius:6px}
+.key span{display:inline-block;width:10px;height:3px;vertical-align:middle;margin:0 4px 0 10px}
+</style></head><body><main>
+<h1>StarTec ST-801</h1>
+<div class="card row">
+  <div class="big" id="temp">--</div>
+  <div>
+    <div>set <b id="sp">--</b> °C · output <b id="out">--</b> % <span id="ready"></span></div>
+    <div class="muted" id="state">connecting…</div>
+  </div>
+</div>
+<div class="card">
+  <canvas id="chart"></canvas>
+  <div class="muted key">last 10 min<span style="background:#ff8a1f"></span>temperature<span style="background:#4aa8ff"></span>setpoint<span style="background:#444;height:8px"></span>heater output</div>
+</div>
+<div class="card row">
+  <label>Setpoint °C<input id="inSp" type="number" min="0" step="5"></label>
+  <button onclick="setSp()">Set</button>
+  <button class="off" onclick="heaterOff()">Heater OFF</button>
+</div>
+<div class="card">
+  <div class="row">
+    <label>Kp<input id="kp" type="number" step="0.1" min="0"></label>
+    <label>Ki<input id="ki" type="number" step="0.01" min="0"></label>
+    <label>Kd<input id="kd" type="number" step="0.1" min="0"></label>
+    <button onclick="setPid()">Apply &amp; save</button>
+    <button onclick="loadPid()" style="background:#444">Reload</button>
+  </div>
+  <div class="muted" id="pidmsg" style="margin-top:6px">Gains are saved in the station and survive a power cycle.</div>
+</div>
+<div class="card"><div class="muted" style="margin-bottom:6px">Event log</div><div id="log"></div></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const HIST=600;
+let hist=[],hseq=0,lseq=0,last=null;
+
+async function post(url,data){
+  try{
+    const r=await fetch(url,{method:'POST',body:new URLSearchParams(data)});
+    const t=await r.text();
+    if(!r.ok){alert(t);return false;}
+    return true;
+  }catch(e){alert('Station not reachable');return false;}
+}
+function setSp(){post('/api/setpoint',{sp:$('inSp').value});}
+function heaterOff(){post('/api/off',{});}
+function loadPid(){if(last){$('kp').value=last.kp;$('ki').value=last.ki;$('kd').value=last.kd;}}
+async function setPid(){
+  if(await post('/api/pid',{kp:$('kp').value,ki:$('ki').value,kd:$('kd').value}))
+    $('pidmsg').textContent='Saved at '+new Date().toLocaleTimeString();
+}
+function fmtUp(s){const h=Math.floor(s/3600),m=Math.floor(s/60)%60;return h+'h '+String(m).padStart(2,'0')+'m';}
+
+async function poll(){
+  try{
+    const s=await (await fetch('/api/status')).json();
+    const first=!last; last=s;
+    $('temp').textContent=s.t===null?'--':Math.round(s.t)+' °C';
+    $('sp').textContent=s.sp; $('out').textContent=s.out.toFixed(0);
+    $('ready').innerHTML=s.ready?'<span class="ok">· READY</span>':'';
+    let st=s.state+(s.heating?' · heating':'')+' · CJ '+(s.cj===null?'--':s.cj.toFixed(1))+' °C';
+    if(s.rssi) st+=' · WiFi '+s.rssi+' dBm';
+    st+=' · up '+fmtUp(s.up);
+    $('state').innerHTML=(s.fault?'<span class="fault">'+s.fault+'</span> · ':'')+st;
+    $('inSp').max=s.max;
+    if(first){loadPid();$('inSp').value=s.asp;}
+
+    const h=await (await fetch('/api/history?since='+hseq)).json();
+    if(h.reset) hist=[];
+    hist=hist.concat(h.s).slice(-HIST); hseq=h.next;
+
+    const l=await (await fetch('/api/log?since='+lseq)).json();
+    const el=$('log');
+    if(l.reset) el.textContent='';
+    if(l.l.length){
+      const atEnd=el.scrollTop+el.clientHeight>=el.scrollHeight-4;
+      el.textContent+=l.l.join('\n')+'\n';
+      if(atEnd) el.scrollTop=el.scrollHeight;
+    }
+    lseq=l.next;
+    draw();
+  }catch(e){$('state').textContent='connection lost, retrying…';}
+  setTimeout(poll,1000);
+}
+
+function draw(){
+  const c=$('chart'),dpr=window.devicePixelRatio||1,W=c.clientWidth,H=c.clientHeight;
+  c.width=W*dpr;c.height=H*dpr;
+  const g=c.getContext('2d');g.scale(dpr,dpr);g.clearRect(0,0,W,H);
+  if(!hist.length)return;
+  let lo=1e9,hi=-1e9;
+  for(const p of hist)for(const v of [p[0],p[1]])if(v!==null&&v>0){lo=Math.min(lo,v);hi=Math.max(hi,v);}
+  if(lo>hi){lo=0;hi=100;}
+  lo=Math.max(0,Math.floor((lo-10)/50)*50); hi=Math.ceil((hi+10)/50)*50;
+  const L=38,R=W-6,T=6,B=H-6;
+  const x=i=>R-(hist.length-1-i)*(R-L)/(HIST-1), y=v=>B-(v-lo)*(B-T)/(hi-lo);
+  g.font='11px system-ui,sans-serif';
+  const step=(hi-lo)>300?100:50;
+  for(let v=lo;v<=hi;v+=step){
+    g.strokeStyle='#222';g.beginPath();g.moveTo(L,y(v));g.lineTo(R,y(v));g.stroke();
+    g.fillStyle='#777';g.fillText(v,4,y(v)+4);
+  }
+  const bw=Math.max(1,(R-L)/HIST);
+  g.fillStyle='#333';
+  hist.forEach((p,i)=>{const hh=p[2]/100*(B-T);if(hh>0)g.fillRect(x(i)-bw,B-hh,bw,hh);});
+  const line=(k,col)=>{
+    g.strokeStyle=col;g.lineWidth=2;g.beginPath();let pen=false;
+    hist.forEach((p,i)=>{
+      if(p[k]===null){pen=false;return;}
+      if(pen)g.lineTo(x(i),y(p[k]));else g.moveTo(x(i),y(p[k]));
+      pen=true;
+    });
+    g.stroke();
+  };
+  line(1,'#4aa8ff'); line(0,'#ff8a1f');
+}
+window.addEventListener('resize',draw);
+poll();
+</script>
+</body></html>)HTML";

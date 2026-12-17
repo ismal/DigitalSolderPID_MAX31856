@@ -1,7 +1,8 @@
 // =====================================================
-// Digital PID soldering station
+// Digital PID soldering station (StarTec ST-801 retrofit)
 //   ESP32 + MAX31856 thermocouple amplifier + SSD1306 OLED
 //   EC11 rotary encoder + push button
+//   Optional WiFi web interface (live chart, event log, setpoint, PID gains)
 //
 // Controls
 //   Encoder         : setpoint +/- SETPOINT_STEP_ENCODER
@@ -9,12 +10,23 @@
 //   Long press      : heater OFF (setpoint 0), clears a latched fault
 //   Any input while in standby / sleep only wakes the station.
 //
+// Heater drive
+//   OUTPUT_PIN drives the LED of a MOC3041 zero-cross optotriac, which fires
+//   the BT137 triac. The heater gets only the positive half-waves (series
+//   diode V1). A hardware timer decides once per mains cycle (20 ms) whether
+//   that cycle's pulse is ON, spreading the pulses evenly (pulse-density
+//   modulation). The MOC3041 synchronises to the mains itself.
+//
 // Hardware notes
-//   * Fit a pull-down resistor (10k) on the heater MOSFET gate / SSR input:
+//   * Fit a pull-down resistor (10k) on the heater driver input:
 //     the GPIO floats during reset and while the firmware is being flashed.
 //   * Check the pins below against your board's strapping pins
 //     (ESP32-C3: GPIO2/8/9, ESP32-S3: GPIO0/3/45/46). A button or encoder
 //     contact that pulls a strapping pin low during reset can stop the boot.
+//
+// Web interface
+//   Copy secrets.example.h to secrets.h and fill in your WiFi network and a
+//   web password. Without secrets.h the station builds without WiFi.
 // =====================================================
 
 #include <Wire.h>
@@ -23,18 +35,32 @@
 #include <Adafruit_MAX31856.h>
 #include <Preferences.h>
 #include <math.h>
+#include <stdarg.h>
+
+#if __has_include("secrets.h")
+  #include "secrets.h"
+  #define ENABLE_WIFI 1
+#else
+  #define ENABLE_WIFI 0
+#endif
+
+#if ENABLE_WIFI
+  #include <WiFi.h>
+  #include <WebServer.h>
+  #include <ESPmDNS.h>
+  #include "webui.h"
+#endif
 
 // =====================================================
 // BUILD OPTIONS
 // =====================================================
 
-// 1 = log to the serial port, 0 = silent
+// 1 = log to the serial port, 0 = silent (the web event log still works)
 #define DEBUG_SERIAL 1
 
-// Set to 1 if the tip's thermocouple is wired in series with the heater
-// (T12 / JBC style tips). The heater is then forced off for TC_MEASURE_GAP_MS
-// at the end of every output window and the temperature is sampled only at
-// the end of that gap. Leave at 0 for tips with a separate thermocouple.
+// Set to 1 if the tip's thermocouple shares a wire with the heater current.
+// The heater is then kept off for TC_MEASURE_GAP_MS at the end of every
+// MEASURE_PERIOD_MS and the temperature is sampled only inside that gap.
 #define TC_IN_SERIES_WITH_HEATER 0
 
 // 1 = resume heating to the saved setpoint at power-up,
@@ -42,11 +68,8 @@
 //     and restored by the first button press or encoder turn).
 #define HEAT_ON_POWER_UP 1
 
-#if DEBUG_SERIAL
-  #define LOG(...) Serial.printf(__VA_ARGS__)
-#else
-  #define LOG(...) do {} while (0)
-#endif
+// Mains frequency (Hz) of the heater supply
+#define MAINS_HZ 50
 
 // =====================================================
 // PINS
@@ -60,7 +83,7 @@
 #define MAX31856_CLK  4
 #define MAX31856_DO   5   // MAX31856 SDO -> ESP32 input
 #define MAX31856_CS   7
-#define OUTPUT_PIN    10  // heater driver
+#define OUTPUT_PIN    10  // heater driver (MOC3041 LED)
 
 // =====================================================
 // OLED
@@ -97,8 +120,6 @@ static_assert(MAX_SAFE_TEMPERATURE >= SETPOINT_MAX + 25,
 // TIMING
 // =====================================================
 constexpr unsigned long SENSOR_PERIOD_MS     = 250;    // sensor read + PID update
-constexpr unsigned long PID_WINDOW_MS        = 2000;   // time-proportional output window
-constexpr unsigned long TC_MEASURE_GAP_MS    = 300;    // forced-off gap (series TC only)
 constexpr unsigned long SAVE_DELAY_MS        = 2000;   // save setpoint 2 s after last change
 constexpr unsigned long SLEEP_TIMEOUT_MS     = 15UL * 60UL * 1000UL;  // idle -> standby
 constexpr unsigned long AUTO_OFF_TIMEOUT_MS  = 30UL * 60UL * 1000UL;  // standby -> off
@@ -107,6 +128,11 @@ constexpr unsigned long WAKE_SETTLE_MS       = 400;    // encoder stillness to "
 constexpr unsigned long BUTTON_DEBOUNCE_MS   = 30;
 constexpr unsigned long LONG_PRESS_MS        = 1000;
 constexpr unsigned long SERIAL_LOG_PERIOD_MS = 1000;
+constexpr unsigned long HISTORY_PERIOD_MS    = 1000;   // web chart sample period
+
+// Series-thermocouple mode only
+constexpr unsigned long MEASURE_PERIOD_MS    = 2000;   // one reading per period
+constexpr unsigned long TC_MEASURE_GAP_MS    = 300;    // heater forced off before reading
 
 // Bad readings: the heater is switched off on the FIRST bad reading; the PID
 // is only reset and ERROR shown after this many consecutive bad readings.
@@ -116,8 +142,6 @@ constexpr uint8_t OVERTEMP_READINGS_TO_LATCH = 2;
 // Thermal-runaway protection: if the output stays >= RUNAWAY_OUTPUT_PCT while
 // the tip is more than RUNAWAY_MIN_ERROR below the setpoint and the temperature
 // does not rise by RUNAWAY_MIN_RISE within RUNAWAY_TIME_MS, latch a fault.
-// Catches a dead/disconnected sensor chip, a shorted thermocouple, a
-// thermocouple that fell out of the tip, or a failed heater.
 constexpr double        RUNAWAY_OUTPUT_PCT = 80.0;
 constexpr double        RUNAWAY_MIN_ERROR  = 30.0;   // °C
 constexpr double        RUNAWAY_MIN_RISE   = 5.0;    // °C
@@ -130,21 +154,47 @@ constexpr double READY_MAX_OUTPUT = 20.0;  // %
 // =====================================================
 // PID
 // =====================================================
-double Kp = 5.0;    // proportional band = 20 °C
-double Ki = 0.1;    // %/(°C·s)
-double Kd = 8.0;    // %/(°C/s)
+constexpr double KP_DEFAULT = 5.0;    // proportional band = 20 °C
+constexpr double KI_DEFAULT = 0.1;    // %/(°C·s)
+constexpr double KD_DEFAULT = 8.0;    // %/(°C/s)
+constexpr double KP_MAX = 50.0, KI_MAX = 5.0, KD_MAX = 200.0;  // accepted from the web UI
+
+double Kp = KP_DEFAULT;
+double Ki = KI_DEFAULT;
+double Kd = KD_DEFAULT;
 
 constexpr double INTEGRAL_LIMIT  = 50.0;  // max integral contribution, % output
 constexpr double TEMP_FILTER_TAU = 0.75;  // s, temperature filter for the D term
 constexpr double RATE_FILTER_TAU = 0.50;  // s, rate filter for the D term
 
+// =====================================================
+// HEATER DRIVE (hardware timer, pulse-density modulation)
+// =====================================================
+constexpr uint32_t TICKS_PER_CYCLE  = 20;                         // timer ticks per mains cycle
+constexpr uint32_t TICK_HZ          = MAINS_HZ * TICKS_PER_CYCLE; // 1000 Hz at 50 Hz mains
+// The MOC3041 can only fire in a short window just after the zero-crossing.
+// Ending every ON run that much early makes each ON cycle give exactly one
+// heater pulse, whatever the (unsynchronised) phase of the timer.
+constexpr uint32_t GUARD_TICKS      = 2;                          // ≈ 2 ms
+constexpr uint32_t HEATER_KEEPALIVE_TICKS = TICK_HZ / 2;          // heater off if loop() stalls 0.5 s
+
 #if TC_IN_SERIES_WITH_HEATER
-constexpr double MAX_OUTPUT_PCT = 100.0 * (PID_WINDOW_MS - TC_MEASURE_GAP_MS) / PID_WINDOW_MS;
-static_assert(RUNAWAY_OUTPUT_PCT < 100.0 * (PID_WINDOW_MS - TC_MEASURE_GAP_MS) / PID_WINDOW_MS,
-              "Runaway threshold must be reachable with the measurement gap");
+constexpr uint32_t CYCLES_PER_WINDOW = MEASURE_PERIOD_MS * MAINS_HZ / 1000;
+constexpr uint32_t ACTIVE_CYCLES     = (MEASURE_PERIOD_MS - TC_MEASURE_GAP_MS) * MAINS_HZ / 1000;
+constexpr uint32_t MEASURE_AT_CYCLE  = CYCLES_PER_WINDOW - 3;     // read ~60 ms before the gap ends
 #else
-constexpr double MAX_OUTPUT_PCT = 100.0;
+constexpr uint32_t CYCLES_PER_WINDOW = 1;
+constexpr uint32_t ACTIVE_CYCLES     = 1;
 #endif
+constexpr double MAX_OUTPUT_PCT = 100.0 * ACTIVE_CYCLES / CYCLES_PER_WINDOW;
+static_assert(RUNAWAY_OUTPUT_PCT < MAX_OUTPUT_PCT, "Runaway threshold must be reachable");
+
+hw_timer_t       *heaterTimer     = nullptr;
+volatile bool     heaterEnable    = false;  // set by loop(); false = heater off
+volatile uint16_t heaterLevelPm   = 0;      // 0..1000 ‰ of full power
+volatile uint32_t heaterKeepAlive = 0;      // refreshed by loop(), counted down by the ISR
+volatile bool     heaterPinState  = false;
+volatile bool     measureRequest  = false;  // series mode: "read the sensor now"
 
 // =====================================================
 // STATE
@@ -171,13 +221,11 @@ bool        readingValid     = false;  // was the most recent reading good?
 uint8_t     badReadingCount  = 0;
 uint8_t     overtempCount    = 0;
 SensorError sensorError      = SENSOR_OK;   // shown once BAD_READINGS_BEFORE_ERROR reached
-SensorError lastBadReason    = SENSOR_OK;
-uint8_t     lastFaultBits    = 0;
 LatchedFault latchedFault    = FAULT_NONE;
 
 // PID
 bool          pidInitialized       = false;
-double        pidOutput            = 0;    // % (0..MAX_OUTPUT_PCT), applied output
+double        pidOutput            = 0;    // % of full power (0..MAX_OUTPUT_PCT)
 double        integralTerm         = 0;    // stored as % output contribution
 double        filteredTemperature  = NAN;
 double        prevFilteredTemperature = NAN;
@@ -189,11 +237,6 @@ bool          tipReady             = false;
 bool          runawayArmed     = false;
 unsigned long runawayStartTime = 0;
 double        runawayStartTemp = 0;
-
-// Heater output
-bool          heaterOn         = false;
-unsigned long windowStart      = 0;
-bool          sampledThisWindow = false;
 
 // Encoder (ISR)
 volatile uint8_t encoderState       = 0;
@@ -209,6 +252,54 @@ unsigned long buttonPressTime   = 0;
 bool          longPressHandled  = false;
 
 bool displayDirty = true;
+
+// OLED overlay with the IP address after WiFi comes up
+char          ipText[32]   = "";
+unsigned long ipShowUntil  = 0;
+
+// =====================================================
+// EVENT LOG (serial + ring buffer for the web UI)
+// =====================================================
+constexpr size_t LOG_LINES    = 40;
+constexpr size_t LOG_LINE_LEN = 96;
+char     logLines[LOG_LINES][LOG_LINE_LEN];
+uint32_t logCount = 0;   // total lines ever written
+
+void logEvent(const char *fmt, ...) {
+  char msg[LOG_LINE_LEN - 12];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, args);
+  va_end(args);
+
+  char *line = logLines[logCount % LOG_LINES];
+  snprintf(line, LOG_LINE_LEN, "[%6lus] %s", millis() / 1000, msg);
+  logCount++;
+#if DEBUG_SERIAL
+  Serial.println(line);
+#endif
+}
+
+// =====================================================
+// HISTORY (web chart): one sample per second, last 10 minutes
+// =====================================================
+constexpr size_t HISTORY_LEN = 600;
+struct HistorySample {
+  int16_t temp10;   // °C × 10, INT16_MIN = no valid reading
+  int16_t setpoint;
+  uint8_t output;   // %
+};
+HistorySample history[HISTORY_LEN];
+uint32_t      historyCount = 0;
+
+void recordHistory() {
+  HistorySample &s = history[historyCount % HISTORY_LEN];
+  bool valid = sensorError == SENSOR_OK && latchedFault == FAULT_NONE && !isnan(temperature);
+  s.temp10   = valid ? (int16_t)lroundf(temperature * 10.0f) : INT16_MIN;
+  s.setpoint = (int16_t)setpoint;
+  s.output   = (uint8_t)lround(constrain(pidOutput, 0.0, 100.0));
+  historyCount++;
+}
 
 // =====================================================
 // ENCODER QUADRATURE TABLE
@@ -235,16 +326,78 @@ void IRAM_ATTR encoderISR() {
 // =====================================================
 // HEATER OUTPUT
 // =====================================================
-void setHeater(bool on) {
-  if (on != heaterOn) {
-    heaterOn = on;
+// Timer ISR, TICKS_PER_CYCLE times per mains cycle. Runs independently of
+// loop(), so WiFi, the web server and the display cannot disturb the timing.
+void ARDUINO_ISR_ATTR onHeaterTick() {
+  static uint8_t  tick   = 0;
+  static uint16_t cycle  = 0;    // cycle index within the measurement window
+  static uint32_t acc    = 0;    // pulse-density accumulator
+  static bool     curOn  = false;
+  static bool     nextOn = false;
+
+  uint32_t keepAlive = heaterKeepAlive;
+  if (keepAlive > 0) heaterKeepAlive = keepAlive - 1;
+  bool enabled = heaterEnable && heaterKeepAlive > 0;
+
+  if (tick == 0) {
+    curOn = enabled && nextOn;
+    // Decide the NEXT cycle now, so an ON run can be ended GUARD_TICKS early
+    uint16_t nextCycle = (cycle + 1) % CYCLES_PER_WINDOW;
+    nextOn = false;
+    if (!enabled) {
+      acc = 0;
+    } else if (nextCycle < ACTIVE_CYCLES) {
+      acc += (uint32_t)heaterLevelPm * CYCLES_PER_WINDOW;
+      if (acc >= 1000UL * ACTIVE_CYCLES) {
+        acc -= 1000UL * ACTIVE_CYCLES;
+        nextOn = true;
+      }
+    }
+  }
+
+  bool endRunEarly = !nextOn && tick >= TICKS_PER_CYCLE - GUARD_TICKS;
+  bool on = enabled && curOn && !endRunEarly;
+  if (on != heaterPinState) {
+    heaterPinState = on;
     digitalWrite(OUTPUT_PIN, on ? HIGH : LOW);
+  }
+
+  if (++tick >= TICKS_PER_CYCLE) {
+    tick = 0;
+    if (++cycle >= CYCLES_PER_WINDOW) cycle = 0;
+#if TC_IN_SERIES_WITH_HEATER
+    if (cycle == MEASURE_AT_CYCLE) measureRequest = true;
+#endif
   }
 }
 
 void forceHeaterOff() {
-  heaterOn = false;
+  heaterEnable = false;           // first: stops the ISR from switching back on
+  heaterPinState = false;
   digitalWrite(OUTPUT_PIN, LOW);
+}
+
+void startHeaterTimer() {
+  heaterTimer = timerBegin(1000000);                 // 1 MHz timer clock
+  timerAttachInterrupt(heaterTimer, &onHeaterTick);
+  timerAlarm(heaterTimer, 1000000 / TICK_HZ, true, 0);
+}
+
+// Called every loop(): hands the PID output to the ISR
+void updateHeater() {
+  bool allowed = latchedFault == FAULT_NONE && readingValid &&
+                 setpoint > 0 && pidInitialized;
+  heaterKeepAlive = HEATER_KEEPALIVE_TICKS;
+  if (!allowed) {
+    if (heaterEnable) forceHeaterOff();
+    return;
+  }
+  heaterLevelPm = (uint16_t)lround(constrain(pidOutput, 0.0, 100.0) * 10.0);
+  heaterEnable = true;
+}
+
+bool heaterActive() {
+  return heaterEnable && pidOutput > 0;
 }
 
 // =====================================================
@@ -252,7 +405,7 @@ void forceHeaterOff() {
 // =====================================================
 void haltWithMessage(const char *line1, const char *line2, bool displayOk) {
   forceHeaterOff();
-  LOG("HALT: %s %s\n", line1, line2);
+  logEvent("HALT: %s %s", line1, line2);
   if (displayOk) {
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
@@ -269,6 +422,16 @@ void haltWithMessage(const char *line1, const char *line2, bool displayOk) {
   }
 }
 
+void loadPidGains() {
+  double kp = preferences.getDouble("kp", KP_DEFAULT);
+  double ki = preferences.getDouble("ki", KI_DEFAULT);
+  double kd = preferences.getDouble("kd", KD_DEFAULT);
+  if (isfinite(kp) && kp >= 0 && kp <= KP_MAX) Kp = kp;
+  if (isfinite(ki) && ki >= 0 && ki <= KI_MAX) Ki = ki;
+  if (isfinite(kd) && kd >= 0 && kd <= KD_MAX) Kd = kd;
+  logEvent("PID gains: Kp=%.3f Ki=%.3f Kd=%.3f", Kp, Ki, Kd);
+}
+
 void setup() {
   // Heater OFF before anything else
   pinMode(OUTPUT_PIN, OUTPUT);
@@ -278,7 +441,7 @@ void setup() {
   Serial.begin(115200);
   delay(500);
 #endif
-  LOG("\nSystem starting...\n");
+  logEvent("System starting");
 
   // OLED
   Wire.begin(OLED_SDA, OLED_SCL);
@@ -308,11 +471,11 @@ void setup() {
     haltWithMessage("MAX31856", "not found", true);
   }
 
-  // Saved setpoint (validated)
+  // Saved settings (validated)
   preferences.begin("settings", false);
   int saved = preferences.getInt("setpoint", 0);
   saved = constrain(saved, SETPOINT_MIN, SETPOINT_MAX);
-  LOG("Loaded setpoint: %d\n", saved);
+  logEvent("Loaded setpoint: %d C", saved);
 #if HEAT_ON_POWER_UP
   setpoint = saved;
 #else
@@ -321,15 +484,22 @@ void setup() {
   setpoint = 0;
   if (saved > 0) powerState = POWER_SLEEP_OFF;
 #endif
+  loadPidGains();
 
   lastActivityTime = millis();
-  windowStart = millis();
 
   showDisplay();
 
+  startHeaterTimer();
+#if ENABLE_WIFI
+  setupWifi();
+#else
+  logEvent("No secrets.h: WiFi disabled");
+#endif
+
   // Reset the chip if loop() ever stops running (heater stuck ON otherwise)
   enableLoopWDT();
-  LOG("System ready.\n");
+  logEvent("System ready");
 }
 
 // =====================================================
@@ -347,19 +517,23 @@ void loop() {
     setpointDirty = false;
   }
 
-  // Advance the output window
-  while (now - windowStart >= PID_WINDOW_MS) {
-    windowStart += PID_WINDOW_MS;
-    sampledThisWindow = false;
-  }
-
   if (sampleDue(now)) {
     readTemperature(now);
     updateControl(now);
     displayDirty = true;
   }
 
-  updateHeater(now);
+  updateHeater();
+
+  static unsigned long lastHistory = 0;
+  if (now - lastHistory >= HISTORY_PERIOD_MS) {
+    lastHistory = now;
+    recordHistory();
+  }
+
+#if ENABLE_WIFI
+  handleWifi(now);
+#endif
 
   if (displayDirty) {
     displayDirty = false;
@@ -369,9 +543,10 @@ void loop() {
 
 bool sampleDue(unsigned long now) {
 #if TC_IN_SERIES_WITH_HEATER
-  // Once per window, at the end of the forced-off measurement gap
-  if (!sampledThisWindow && (now - windowStart) >= PID_WINDOW_MS - 20) {
-    sampledThisWindow = true;
+  // Requested by the heater ISR near the end of the forced-off gap
+  (void)now;
+  if (measureRequest) {
+    measureRequest = false;
     return true;
   }
   return false;
@@ -385,34 +560,22 @@ bool sampleDue(unsigned long now) {
 #endif
 }
 
-// Runs every loop() so the on-time has millisecond resolution
-void updateHeater(unsigned long now) {
-  bool allowed = latchedFault == FAULT_NONE && readingValid &&
-                 setpoint > 0 && pidInitialized;
-  if (!allowed) {
-    setHeater(false);
-    return;
-  }
-  unsigned long onTime = (unsigned long)(PID_WINDOW_MS * (pidOutput / 100.0));
-  setHeater((now - windowStart) < onTime);
-}
-
 // =====================================================
 // SETPOINT / POWER STATE
 // =====================================================
 void saveSetpoint() {
   int value = (powerState == POWER_ACTIVE) ? setpoint : activeSetpoint;
   preferences.putInt("setpoint", value);
-  LOG("Saved setpoint: %d\n", value);
+  logEvent("Saved setpoint: %d C", value);
 }
 
-void changeSetpoint(int delta) {
-  int newSetpoint = constrain(setpoint + delta, SETPOINT_MIN, SETPOINT_MAX);
+void applySetpoint(int newSetpoint, const char *source) {
+  newSetpoint = constrain(newSetpoint, SETPOINT_MIN, SETPOINT_MAX);
   if (newSetpoint != setpoint) {
     setpoint = newSetpoint;
     setpointDirty = true;
     lastSetpointChange = millis();
-    LOG("Setpoint: %d\n", setpoint);
+    logEvent("Setpoint %d C (%s)", setpoint, source);
   }
   displayDirty = true;
 }
@@ -423,7 +586,7 @@ bool registerActivity() {
   if (powerState != POWER_ACTIVE) {
     setpoint = activeSetpoint;
     powerState = POWER_ACTIVE;
-    LOG("Waking -> setpoint %d\n", setpoint);
+    logEvent("Waking -> setpoint %d C", setpoint);
     displayDirty = true;
     return true;
   }
@@ -438,15 +601,32 @@ void handlePowerTimeouts(unsigned long now) {
     setpoint = min(setpoint, STANDBY_TEMPERATURE);
     powerState = POWER_STANDBY;
     displayDirty = true;
-    LOG("Entering standby (%d C)\n", setpoint);
+    logEvent("Entering standby (%d C)", setpoint);
   }
 
   if (powerState == POWER_STANDBY && idle >= SLEEP_TIMEOUT_MS + AUTO_OFF_TIMEOUT_MS) {
     setpoint = 0;
     powerState = POWER_SLEEP_OFF;
     displayDirty = true;
-    LOG("Standby timeout -> heater OFF\n");
+    logEvent("Standby timeout -> heater OFF");
   }
+}
+
+// Heater OFF. Only a physical long press may clear a latched fault.
+void turnOff(bool clearFault, const char *source) {
+  registerActivity();
+  powerState = POWER_ACTIVE;
+  if (clearFault && latchedFault != FAULT_NONE) {
+    logEvent("Fault cleared (%s)", source);
+    latchedFault = FAULT_NONE;
+    overtempCount = 0;
+  }
+  setpoint = 0;
+  setpointDirty = true;
+  lastSetpointChange = millis();
+  resetPid();
+  displayDirty = true;
+  logEvent("Heater OFF (%s)", source);
 }
 
 // =====================================================
@@ -472,7 +652,7 @@ void handleEncoder(unsigned long now) {
     displayDirty = true;
     return;
   }
-  changeSetpoint(steps * SETPOINT_STEP_ENCODER);
+  applySetpoint(setpoint + steps * SETPOINT_STEP_ENCODER, "encoder");
 }
 
 // =====================================================
@@ -481,23 +661,7 @@ void handleEncoder(unsigned long now) {
 void onShortPress() {
   if (registerActivity()) return;            // wake only
   if (latchedFault != FAULT_NONE) return;    // only a long press clears a fault
-  changeSetpoint(SETPOINT_STEP_BUTTON);
-}
-
-void onLongPress() {
-  registerActivity();
-  powerState = POWER_ACTIVE;
-  if (latchedFault != FAULT_NONE) {
-    LOG("Fault cleared by user\n");
-    latchedFault = FAULT_NONE;
-    overtempCount = 0;
-  }
-  setpoint = 0;
-  setpointDirty = true;
-  lastSetpointChange = millis();
-  resetPid();
-  displayDirty = true;
-  LOG("Long press -> heater OFF\n");
+  applySetpoint(setpoint + SETPOINT_STEP_BUTTON, "button");
 }
 
 void handleButton(unsigned long now) {
@@ -520,19 +684,33 @@ void handleButton(unsigned long now) {
   if (buttonStable == LOW && !longPressHandled &&
       (now - buttonPressTime >= LONG_PRESS_MS)) {
     longPressHandled = true;
-    onLongPress();
+    turnOff(true, "long press");
   }
 }
 
 // =====================================================
 // SENSOR
 // =====================================================
+const char *latchedFaultText(LatchedFault f) {
+  return f == FAULT_OVERTEMP ? "OVERTEMP" : f == FAULT_RUNAWAY ? "NO HEAT RISE" : "";
+}
+
+const char *sensorErrorText(SensorError e) {
+  switch (e) {
+    case SENSOR_OK:      return "";
+    case SENSOR_OPEN:    return "OPEN";
+    case SENSOR_NO_CHIP: return "NOCHIP";
+    case SENSOR_RANGE:   return "RANGE";
+    default:             return "ERROR";
+  }
+}
+
 void latchFault(LatchedFault f) {
   forceHeaterOff();
   latchedFault = f;
   resetPid();
   displayDirty = true;
-  LOG("!!! FAULT LATCHED: %s !!!\n", f == FAULT_OVERTEMP ? "OVER TEMPERATURE" : "THERMAL RUNAWAY");
+  logEvent("!!! FAULT LATCHED: %s !!!", latchedFaultText(f));
 }
 
 void readTemperature(unsigned long now) {
@@ -561,12 +739,10 @@ void readTemperature(unsigned long now) {
   if (reason != SENSOR_OK) {
     readingValid = false;
     forceHeaterOff();
-    lastBadReason = reason;
-    lastFaultBits = fault;
     if (badReadingCount < 255) badReadingCount++;
     if (badReadingCount == 1 || badReadingCount == BAD_READINGS_BEFORE_ERROR) {
-      LOG("Bad reading (%u): reason %u, fault 0x%02X, T=%.1f\n",
-          (unsigned)badReadingCount, (unsigned)reason, (unsigned)fault, measured);
+      logEvent("Bad reading #%u: %s, fault 0x%02X, T=%.1f",
+               (unsigned)badReadingCount, sensorErrorText(reason), (unsigned)fault, measured);
     }
     if (badReadingCount >= BAD_READINGS_BEFORE_ERROR) {
       sensorError = reason;
@@ -575,6 +751,7 @@ void readTemperature(unsigned long now) {
     return;
   }
 
+  if (sensorError != SENSOR_OK) logEvent("Sensor OK again");
   readingValid    = true;
   badReadingCount = 0;
   sensorError     = SENSOR_OK;
@@ -582,11 +759,11 @@ void readTemperature(unsigned long now) {
   cjTemperature   = cj;
 
 #if DEBUG_SERIAL
-  static unsigned long lastLog = 0;
-  if (now - lastLog >= SERIAL_LOG_PERIOD_MS) {
-    lastLog = now;
-    LOG("T: %.1f C  Set: %d C  CJ: %.1f C  Out: %.0f%%  Heater: %s\n",
-        temperature, setpoint, cjTemperature, pidOutput, heaterOn ? "ON" : "OFF");
+  static unsigned long lastTrace = 0;
+  if (now - lastTrace >= SERIAL_LOG_PERIOD_MS) {
+    lastTrace = now;
+    Serial.printf("T: %.1f C  Set: %d C  CJ: %.1f C  Out: %.1f%%\n",
+                  temperature, setpoint, cjTemperature, pidOutput);
   }
 #else
   (void)now;
@@ -681,6 +858,253 @@ void checkRunaway(unsigned long now, double error) {
   }
 }
 
+void setPidGains(double kp, double ki, double kd) {
+  Kp = kp;
+  Ki = ki;   // integral is stored as % output, so changing Ki causes no jump
+  Kd = kd;
+  preferences.putDouble("kp", Kp);
+  preferences.putDouble("ki", Ki);
+  preferences.putDouble("kd", Kd);
+  logEvent("PID gains set: Kp=%.3f Ki=%.3f Kd=%.3f", Kp, Ki, Kd);
+}
+
+// =====================================================
+// WIFI + WEB INTERFACE
+// =====================================================
+#if ENABLE_WIFI
+static_assert(sizeof(AP_PASSWORD) >= 9, "AP_PASSWORD must be at least 8 characters");
+
+constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS = 20000;  // then fall back to access point
+constexpr unsigned long IP_SHOW_MS              = 8000;
+
+WebServer server(80);
+bool          wifiWasConnected = false;
+bool          wifiEverConnected = false;
+bool          wifiApMode       = false;
+bool          mdnsStarted      = false;
+unsigned long wifiStartTime    = 0;
+
+bool checkAuth() {
+  if (!server.authenticate(WEB_USER, WEB_PASSWORD)) {
+    server.requestAuthentication(BASIC_AUTH, "ST-801");
+    return false;
+  }
+  return true;
+}
+
+void appendNumber(String &out, double v, int digits) {
+  if (isfinite(v)) out += String(v, digits);
+  else             out += "null";
+}
+
+void appendJsonString(String &out, const char *s) {
+  out += '"';
+  for (; *s; s++) {
+    if (*s == '"' || *s == '\\') { out += '\\'; out += *s; }
+    else if ((uint8_t)*s >= 0x20) out += *s;
+  }
+  out += '"';
+}
+
+const char *powerStateText() {
+  if (setpoint == 0 && powerState == POWER_ACTIVE) return "heater off";
+  switch (powerState) {
+    case POWER_STANDBY:   return "standby";
+    case POWER_SLEEP_OFF: return "sleep (off)";
+    default:              return "active";
+  }
+}
+
+void handleRoot() {
+  if (!checkAuth()) return;
+  server.send(200, "text/html", INDEX_HTML);
+}
+
+void handleStatus() {
+  if (!checkAuth()) return;
+  String fault;
+  if (latchedFault != FAULT_NONE)   fault = String("FAULT: ") + latchedFaultText(latchedFault);
+  else if (sensorError != SENSOR_OK) fault = String("SENSOR: ") + sensorErrorText(sensorError);
+
+  bool tValid = sensorError == SENSOR_OK && latchedFault == FAULT_NONE;
+  String out;
+  out.reserve(400);
+  out += "{\"t\":";      appendNumber(out, tValid ? temperature : NAN, 1);
+  out += ",\"sp\":";     out += setpoint;
+  out += ",\"asp\":";    out += (powerState == POWER_ACTIVE ? setpoint : activeSetpoint);
+  out += ",\"out\":";    appendNumber(out, pidOutput, 1);
+  out += ",\"cj\":";     appendNumber(out, cjTemperature, 1);
+  out += ",\"ready\":";  out += tipReady ? "true" : "false";
+  out += ",\"heating\":"; out += heaterActive() ? "true" : "false";
+  out += ",\"state\":";  appendJsonString(out, powerStateText());
+  out += ",\"fault\":";  appendJsonString(out, fault.c_str());
+  out += ",\"kp\":";     appendNumber(out, Kp, 3);
+  out += ",\"ki\":";     appendNumber(out, Ki, 3);
+  out += ",\"kd\":";     appendNumber(out, Kd, 3);
+  out += ",\"max\":";    out += SETPOINT_MAX;
+  out += ",\"rssi\":";   out += wifiApMode ? 0 : WiFi.RSSI();
+  out += ",\"up\":";     out += millis() / 1000;
+  out += "}";
+  server.send(200, "application/json", out);
+}
+
+// Returns the first sequence number to send, given what the client already has
+uint32_t firstToSend(uint32_t since, uint32_t count, uint32_t capacity, bool &reset) {
+  uint32_t oldest = count > capacity ? count - capacity : 0;
+  reset = since > count;              // station rebooted: client must start over
+  if (reset || since < oldest) return oldest;
+  return since;
+}
+
+void handleHistory() {
+  if (!checkAuth()) return;
+  bool reset;
+  uint32_t since = server.hasArg("since") ? strtoul(server.arg("since").c_str(), nullptr, 10) : 0;
+  uint32_t start = firstToSend(since, historyCount, HISTORY_LEN, reset);
+
+  String out;
+  out.reserve(64 + (historyCount - start) * 16);
+  out += "{\"reset\":"; out += reset ? "true" : "false";
+  out += ",\"next\":";  out += historyCount;
+  out += ",\"s\":[";
+  for (uint32_t i = start; i < historyCount; i++) {
+    const HistorySample &s = history[i % HISTORY_LEN];
+    if (i != start) out += ',';
+    out += '[';
+    if (s.temp10 == INT16_MIN) out += "null";
+    else                       out += String(s.temp10 / 10.0, 1);
+    out += ',';  out += s.setpoint;
+    out += ',';  out += s.output;
+    out += ']';
+  }
+  out += "]}";
+  server.send(200, "application/json", out);
+}
+
+void handleLog() {
+  if (!checkAuth()) return;
+  bool reset;
+  uint32_t since = server.hasArg("since") ? strtoul(server.arg("since").c_str(), nullptr, 10) : 0;
+  uint32_t start = firstToSend(since, logCount, LOG_LINES, reset);
+
+  String out;
+  out.reserve(64 + (logCount - start) * LOG_LINE_LEN);
+  out += "{\"reset\":"; out += reset ? "true" : "false";
+  out += ",\"next\":";  out += logCount;
+  out += ",\"l\":[";
+  for (uint32_t i = start; i < logCount; i++) {
+    if (i != start) out += ',';
+    appendJsonString(out, logLines[i % LOG_LINES]);
+  }
+  out += "]}";
+  server.send(200, "application/json", out);
+}
+
+void handleSetpoint() {
+  if (!checkAuth()) return;
+  if (!server.hasArg("sp")) { server.send(400, "text/plain", "Missing sp"); return; }
+  long sp = server.arg("sp").toInt();
+  if (sp < SETPOINT_MIN || sp > SETPOINT_MAX) {
+    server.send(400, "text/plain", String("Setpoint must be ") + SETPOINT_MIN + ".." + SETPOINT_MAX);
+    return;
+  }
+  if (latchedFault != FAULT_NONE) {
+    server.send(409, "text/plain", "Fault latched: clear it with a long press on the station");
+    return;
+  }
+  registerActivity();
+  applySetpoint((int)sp, "web");
+  server.send(200, "text/plain", "OK");
+}
+
+void handleOff() {
+  if (!checkAuth()) return;
+  turnOff(false, "web");
+  server.send(200, "text/plain", "OK");
+}
+
+bool parseGain(const char *name, double maxValue, double &value) {
+  if (!server.hasArg(name)) return false;
+  String s = server.arg(name);
+  s.trim();
+  if (s.length() == 0) return false;
+  value = s.toDouble();
+  return isfinite(value) && value >= 0 && value <= maxValue;
+}
+
+void handlePid() {
+  if (!checkAuth()) return;
+  double kp, ki, kd;
+  if (!parseGain("kp", KP_MAX, kp) || !parseGain("ki", KI_MAX, ki) || !parseGain("kd", KD_MAX, kd)) {
+    server.send(400, "text/plain",
+                String("Gains must be numbers: Kp 0..") + KP_MAX + ", Ki 0.." + KI_MAX + ", Kd 0.." + KD_MAX);
+    return;
+  }
+  setPidGains(kp, ki, kd);
+  server.send(200, "text/plain", "OK");
+}
+
+void setupWifi() {
+  WiFi.setHostname(HOSTNAME);
+  if (strlen(WIFI_SSID) > 0) {
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    logEvent("WiFi: connecting to '%s'", WIFI_SSID);
+  }
+  wifiStartTime = millis();
+
+  server.on("/",             HTTP_GET,  handleRoot);
+  server.on("/api/status",   HTTP_GET,  handleStatus);
+  server.on("/api/history",  HTTP_GET,  handleHistory);
+  server.on("/api/log",      HTTP_GET,  handleLog);
+  server.on("/api/setpoint", HTTP_POST, handleSetpoint);
+  server.on("/api/off",      HTTP_POST, handleOff);
+  server.on("/api/pid",      HTTP_POST, handlePid);
+  server.onNotFound([]() { server.send(404, "text/plain", "Not found"); });
+  server.begin();
+}
+
+void showIp(const char *prefix, IPAddress ip) {
+  snprintf(ipText, sizeof(ipText), "%s%s", prefix, ip.toString().c_str());
+  ipShowUntil = millis() + IP_SHOW_MS;
+  displayDirty = true;
+}
+
+void handleWifi(unsigned long now) {
+  if (!wifiApMode) {
+    bool connected = WiFi.status() == WL_CONNECTED;
+    if (connected && !wifiWasConnected) {
+      logEvent("WiFi connected: http://%s  (http://%s.local)",
+               WiFi.localIP().toString().c_str(), HOSTNAME);
+      showIp("", WiFi.localIP());
+      wifiEverConnected = true;
+      if (!mdnsStarted && MDNS.begin(HOSTNAME)) {
+        MDNS.addService("http", "tcp", 80);
+        mdnsStarted = true;
+      }
+    } else if (!connected && wifiWasConnected) {
+      logEvent("WiFi connection lost, reconnecting");
+    }
+    wifiWasConnected = connected;
+
+    // Never connected: fall back to an own access point (until next reboot)
+    if (!connected && !wifiEverConnected &&
+        now - wifiStartTime >= (strlen(WIFI_SSID) > 0 ? WIFI_CONNECT_TIMEOUT_MS : 0)) {
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_AP);
+      WiFi.softAP(HOSTNAME, AP_PASSWORD);
+      wifiApMode = true;
+      logEvent("WiFi access point '%s' started: http://%s",
+               HOSTNAME, WiFi.softAPIP().toString().c_str());
+      showIp("AP ", WiFi.softAPIP());
+    }
+  }
+
+  server.handleClient();
+}
+#endif
+
 // =====================================================
 // OLED DISPLAY
 // =====================================================
@@ -702,17 +1126,8 @@ void printRightAligned(const char *text, uint8_t size, int16_t y) {
   display.print(text);
 }
 
-const char *sensorErrorText(SensorError e) {
-  switch (e) {
-    case SENSOR_OPEN:    return "OPEN";
-    case SENSOR_NO_CHIP: return "NOCHIP";
-    case SENSOR_RANGE:   return "RANGE";
-    default:             return "ERROR";
-  }
-}
-
 void showDisplay() {
-  char buf[16];
+  char buf[24];
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
 
@@ -727,7 +1142,7 @@ void showDisplay() {
     if (latchedFault == FAULT_OVERTEMP) {
       snprintf(buf, sizeof(buf), "OVERTEMP >%.0fC", MAX_SAFE_TEMPERATURE);
     } else {
-      snprintf(buf, sizeof(buf), "NO HEAT RISE");
+      snprintf(buf, sizeof(buf), "%s", latchedFaultText(latchedFault));
     }
     printCentered(buf, 1, 36);
     printCentered("hold:reset", 2, 46);
@@ -766,7 +1181,16 @@ void showDisplay() {
     display.print("C");
   }
 
-  // ---- Bottom row (y 45..60): setpoint on the left ----
+  // ---- Bottom row (y 45..60) ----
+  if (ipText[0] && (long)(ipShowUntil - millis()) > 0) {
+    // IP address for a few seconds after WiFi comes up
+    display.setTextSize(1);
+    display.setCursor(1, 49);
+    display.print(ipText);
+    display.display();
+    return;
+  }
+
   display.setTextSize(2);
   display.setCursor(1, 45);
   if (powerState == POWER_STANDBY) {
@@ -778,17 +1202,15 @@ void showDisplay() {
   }
   display.print(buf);
 
-  // ---- Bottom row, right column (x 88..127) ----
+  // Right column (x 88..127)
   if (powerState == POWER_ACTIVE) {
     if (tipReady) {
       display.setTextSize(1);
       display.setCursor(92, 45);
       display.print("RDY");
     }
-    if (heaterOn || pidOutput > 0) {
-      // Filled = heater on right now, outline = heating this window
-      if (heaterOn) display.fillCircle(123, 48, 3, SSD1306_WHITE);
-      else          display.drawCircle(123, 48, 3, SSD1306_WHITE);
+    if (heaterActive()) {
+      display.fillCircle(123, 48, 3, SSD1306_WHITE);   // heating
     }
 
     unsigned long idleMs = millis() - lastActivityTime;
