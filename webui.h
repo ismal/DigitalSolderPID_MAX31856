@@ -24,6 +24,10 @@ button{padding:8px 14px;border:0;border-radius:4px;background:#2d6cdf;color:#fff
 button.off{background:#b33}
 #log{font:12px ui-monospace,Consolas,monospace;white-space:pre-wrap;max-height:240px;overflow:auto;background:#0b0b0b;padding:8px;border-radius:6px}
 .key span{display:inline-block;width:10px;height:3px;vertical-align:middle;margin:0 4px 0 10px}
+table{border-collapse:collapse;margin-top:10px;font-variant-numeric:tabular-nums}
+th,td{padding:5px 12px 5px 0;text-align:left}
+th{color:#999;font-weight:500;font-size:12px}
+button.small{padding:4px 10px;font-size:13px;background:#444}
 </style></head><body><main>
 <h1>StarTec ST-801</h1>
 <div class="card row">
@@ -52,6 +56,16 @@ button.off{background:#b33}
   </div>
   <div class="muted" id="pidmsg" style="margin-top:6px">Gains are saved in the station and survive a power cycle.</div>
 </div>
+<div class="card">
+  <div class="row">
+    <button id="atBtn" onclick="atToggle()">Start autotune</button>
+    <span id="atState" class="muted"></span>
+  </div>
+  <div class="muted" style="margin-top:6px">Switches the heater fully on and off around the current setpoint and
+  measures how the temperature swings (usually 2–5 minutes), then suggests PID gains.
+  Turning the knob or pressing the button on the station cancels it.</div>
+  <div id="atRes"></div>
+</div>
 <div class="card"><div class="muted" style="margin-bottom:6px">Event log</div><div id="log"></div></div>
 </main>
 <script>
@@ -74,6 +88,39 @@ async function setPid(){
   if(await post('/api/pid',{kp:$('kp').value,ki:$('ki').value,kd:$('kd').value}))
     $('pidmsg').textContent='Saved at '+new Date().toLocaleTimeString();
 }
+function atToggle(){
+  if(last&&last.at.state==='running'){post('/api/autotune/cancel',{});return;}
+  if(confirm('Autotune switches the heater fully on and off around '+(last?last.sp:'the')+' °C for a few minutes.\n'+
+             'Put the iron in its stand and stay with the station.\n\nStart autotune?'))
+    post('/api/autotune/start',{});
+}
+function useRule(i){
+  const r=last.at.rules[i];
+  $('kp').value=r.kp;$('ki').value=r.ki;$('kd').value=r.kd;
+  $('pidmsg').textContent='Filled in the "'+r.name+'" values: press Apply & save to use them.';
+}
+let atKey='';
+function renderAt(a){
+  const running=a.state==='running';
+  $('atBtn').textContent=running?'Cancel autotune':'Start autotune';
+  $('atBtn').className=running?'off':'';
+  let s='';
+  if(running) s='running at '+a.sp+' °C · cycle '+a.cycles+' of '+a.need+' measured · '+Math.floor(a.el/60)+':'+String(a.el%60).padStart(2,'0');
+  else if(a.state==='failed') s='<span class="fault">stopped: '+a.msg+'</span>';
+  else if(a.state==='done') s='<span class="ok">done</span> at '+a.sp+' °C · Ku '+a.ku.toFixed(2)+' · Pu '+a.pu.toFixed(1)+' s · swing ±'+a.amp.toFixed(1)+' °C';
+  $('atState').innerHTML=s;
+  const key=a.state+a.ku;
+  if(key===atKey)return;
+  atKey=key;
+  let h='';
+  if(a.state==='done'){
+    h='<table><tr><th>Suggestion</th><th>Kp</th><th>Ki</th><th>Kd</th><th></th></tr>';
+    a.rules.forEach((r,i)=>{h+='<tr><td>'+r.name+'</td><td>'+r.kp.toFixed(2)+'</td><td>'+r.ki.toFixed(3)+
+      '</td><td>'+r.kd.toFixed(1)+'</td><td><button class="small" onclick="useRule('+i+')">Use</button></td></tr>';});
+    h+='</table><div class="muted" style="margin-top:6px">Start with "gentle". If it recovers too slowly after soldering a joint, try "medium".</div>';
+  }
+  $('atRes').innerHTML=h;
+}
 function fmtUp(s){const h=Math.floor(s/3600),m=Math.floor(s/60)%60;return h+'h '+String(m).padStart(2,'0')+'m';}
 
 async function poll(){
@@ -89,6 +136,7 @@ async function poll(){
     $('state').innerHTML=(s.fault?'<span class="fault">'+s.fault+'</span> · ':'')+st;
     $('inSp').max=s.max;
     if(first){loadPid();$('inSp').value=s.asp;}
+    renderAt(s.at);
 
     const h=await (await fetch('/api/history?since='+hseq)).json();
     if(h.reset) hist=[];

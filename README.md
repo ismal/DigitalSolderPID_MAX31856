@@ -13,8 +13,8 @@ temperature, and a rotary encoder sets the target.
 
 - PID temperature control; the heater output is decided once per mains cycle
   by a hardware timer, so the heater pulses are spread evenly
-- Web interface over WiFi: live temperature chart, event log, setpoint and
-  PID gains, password protected
+- Web interface over WiFi: live temperature chart, event log, setpoint,
+  PID gains and a one-click PID autotune, password protected
 - Thermocouple input through a MAX31856 (type E selected in the sketch)
 - 128×64 SSD1306 OLED: large tip temperature, setpoint, heater-demand bar,
   cold-junction temperature and a "ready" indicator
@@ -66,8 +66,8 @@ while the ESP32 is resetting or being flashed.
 1. Copy `secrets.example.h` to `secrets.h` in the sketch folder.
 2. Fill in your WiFi network, an access-point password and a web login.
    `secrets.h` is in `.gitignore`, so it never ends up on GitHub.
-3. Upload. The OLED shows the IP address for a few seconds once connected;
-   the station is also reachable at `http://st801.local`.
+3. Upload. Once connected, the OLED shows the IP address in large text for
+   10 s; the station is also reachable at `http://st801.local`.
 
 If the station cannot join your network within 20 s after power-up, it starts
 its own access point `st801` (password `AP_PASSWORD`) at `http://192.168.4.1`
@@ -77,13 +77,36 @@ WiFi.
 <img src="media/web-interface.png" width="700" alt="Web interface: tip temperature, live chart of temperature, setpoint and heater output, setpoint and PID gain controls, event log">
 
 *Screenshot with simulated data: heat-up to 350 °C, a few soldered joints
-(the dips), then 380 °C.*
+(the dips), 380 °C, then an autotune run (the swings at the right) with its
+suggested gains.*
 
 The page shows the tip temperature, setpoint, heater output and fault status,
 a 10-minute chart and the event log, updated every second. You can set the
 temperature, switch the heater off, and change the PID gains (saved in the
 station). A latched fault can only be cleared with a long press on the station
 itself, not from the web.
+
+### PID autotune
+
+The **Start autotune** button tunes the PID at the current setpoint (at least
+100 °C) with the relay method:
+
+1. The heater is switched fully on below the setpoint and fully off above it
+   (±1 °C), so the temperature swings around the setpoint.
+2. After one start-up cycle, three swings are measured: their period *Pu* and
+   amplitude *a* give the ultimate gain *Ku* = 4·50 % / (π·*a*).
+3. The page then suggests three gain sets: **gentle**, **medium** and
+   **fast**. Click **Use** to copy one into the Kp/Ki/Kd fields, then
+   **Apply & save**.
+
+It usually takes 2–5 minutes. Turning the knob, pressing the button, changing
+the setpoint or any fault cancels it; it also stops after 10 minutes or if the
+temperature overshoots the setpoint by more than 40 °C. The OLED shows
+`TUNE` and the number of measured swings while it runs.
+
+To check the result, heat up from cold and solder a large joint while
+watching the chart: little overshoot, a steady hold, and a quick recovery
+after the dip are what you want.
 
 ## Building
 

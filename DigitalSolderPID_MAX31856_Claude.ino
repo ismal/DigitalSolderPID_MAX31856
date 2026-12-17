@@ -238,6 +238,50 @@ bool          runawayArmed     = false;
 unsigned long runawayStartTime = 0;
 double        runawayStartTemp = 0;
 
+// Autotune (relay method, Åström–Hägglund): the heater is switched between
+// AT_OUTPUT_LOW and AT_OUTPUT_HIGH around the setpoint; the period Pu and
+// amplitude a of the resulting oscillation give the ultimate gain
+// Ku = 4·d / (π·a), with d = half the relay step.
+enum AutotuneState : uint8_t { AT_IDLE, AT_RUNNING, AT_DONE, AT_FAILED };
+
+constexpr double        AT_OUTPUT_HIGH     = MAX_OUTPUT_PCT;
+constexpr double        AT_OUTPUT_LOW      = 0.0;
+constexpr double        AT_HYSTERESIS      = 1.0;    // °C either side of the setpoint
+constexpr uint8_t       AT_CYCLES_MEASURED = 3;      // averaged, after one discarded cycle
+constexpr unsigned long AT_TIMEOUT_MS      = 10UL * 60UL * 1000UL;
+constexpr double        AT_MAX_OVERSHOOT   = 40.0;   // °C above setpoint: abort
+constexpr int           AT_MIN_SETPOINT    = 100;
+
+// Suggested gains: Kp = p·Ku, Ki = i·Ku/Pu, Kd = d·Ku·Pu
+// (Ziegler–Nichols family: the textbook "no overshoot", "some overshoot"
+// and classic rules, named here by how strongly they react)
+struct TuningRule { const char *name; double p, i, d; };
+const TuningRule TUNING_RULES[] = {
+  { "gentle",     0.20, 0.40, 0.0667 },
+  { "medium",     0.33, 0.66, 0.11   },
+  { "fast (Z-N)", 0.60, 1.20, 0.075  },
+};
+constexpr size_t TUNING_RULE_COUNT = sizeof(TUNING_RULES) / sizeof(TUNING_RULES[0]);
+
+struct Autotune {
+  AutotuneState state = AT_IDLE;
+  char          message[64] = "";
+  int           setpoint = 0;
+  bool          heating = false;
+  unsigned long startMs = 0;
+  unsigned long lastSwitchMs = 0;
+  uint8_t       switches = 0;      // heater-off switches so far
+  uint8_t       cycles = 0;        // measured (not discarded) cycles
+  double        peak = -1e9;
+  double        trough = 1e9;
+  double        periodSum = 0;
+  double        ampSum = 0;
+  double        ku = NAN;
+  double        pu = NAN;
+  double        amplitude = NAN;
+};
+Autotune at;
+
 // Encoder (ISR)
 volatile uint8_t encoderState       = 0;
 volatile int     encoderAccumulator = 0;
@@ -254,7 +298,9 @@ bool          longPressHandled  = false;
 bool displayDirty = true;
 
 // OLED overlay with the IP address after WiFi comes up
-char          ipText[32]   = "";
+char          ipHeader[24] = "";
+char          ipAddr[20]   = "";
+char          ipFooter[32] = "";
 unsigned long ipShowUntil  = 0;
 
 // =====================================================
@@ -572,6 +618,7 @@ void saveSetpoint() {
 void applySetpoint(int newSetpoint, const char *source) {
   newSetpoint = constrain(newSetpoint, SETPOINT_MIN, SETPOINT_MAX);
   if (newSetpoint != setpoint) {
+    autotuneAbort("setpoint changed");
     setpoint = newSetpoint;
     setpointDirty = true;
     lastSetpointChange = millis();
@@ -614,6 +661,7 @@ void handlePowerTimeouts(unsigned long now) {
 
 // Heater OFF. Only a physical long press may clear a latched fault.
 void turnOff(bool clearFault, const char *source) {
+  autotuneAbort("heater switched off");
   registerActivity();
   powerState = POWER_ACTIVE;
   if (clearFault && latchedFault != FAULT_NONE) {
@@ -707,6 +755,7 @@ const char *sensorErrorText(SensorError e) {
 
 void latchFault(LatchedFault f) {
   forceHeaterOff();
+  autotuneAbort(latchedFaultText(f));
   latchedFault = f;
   resetPid();
   displayDirty = true;
@@ -745,6 +794,7 @@ void readTemperature(unsigned long now) {
                (unsigned)badReadingCount, sensorErrorText(reason), (unsigned)fault, measured);
     }
     if (badReadingCount >= BAD_READINGS_BEFORE_ERROR) {
+      autotuneAbort("sensor error");
       sensorError = reason;
       resetPid();
     }
@@ -788,12 +838,20 @@ void updateControl(unsigned long now) {
   if (latchedFault != FAULT_NONE || !readingValid || setpoint == 0) {
     // Keep the PID state through a short run of bad readings; readTemperature()
     // resets it once the error is confirmed.
-    if (latchedFault != FAULT_NONE || setpoint == 0) resetPid();
+    if (latchedFault != FAULT_NONE || setpoint == 0) {
+      autotuneAbort(setpoint == 0 ? "heater switched off" : "fault");
+      resetPid();
+    }
     tipReady = false;
     return;
   }
 
   double error = (double)setpoint - temperature;
+
+  if (autotuneRunning()) {
+    autotuneStep(now, error);
+    return;
+  }
 
   if (!pidInitialized) {
     pidInitialized = true;
@@ -858,6 +916,112 @@ void checkRunaway(unsigned long now, double error) {
   }
 }
 
+// =====================================================
+// AUTOTUNE
+// =====================================================
+bool autotuneRunning() {
+  return at.state == AT_RUNNING;
+}
+
+const char *autotuneStateText() {
+  switch (at.state) {
+    case AT_RUNNING: return "running";
+    case AT_DONE:    return "done";
+    case AT_FAILED:  return "failed";
+    default:         return "idle";
+  }
+}
+
+void autotuneFinish(AutotuneState s, const char *msg) {
+  at.state = s;
+  snprintf(at.message, sizeof(at.message), "%s", msg);
+  resetPid();                 // the PID restarts cleanly at the setpoint
+  displayDirty = true;
+  logEvent("Autotune %s: %s", s == AT_DONE ? "done" : "stopped", msg);
+}
+
+void autotuneAbort(const char *reason) {
+  if (autotuneRunning()) autotuneFinish(AT_FAILED, reason);
+}
+
+// nullptr = can start, otherwise the reason it cannot
+const char *autotuneStartError() {
+  if (autotuneRunning())                         return "Autotune is already running";
+  if (latchedFault != FAULT_NONE)                return "A fault is latched";
+  if (sensorError != SENSOR_OK || !readingValid) return "No valid temperature reading";
+  if (powerState != POWER_ACTIVE)                return "The station is in standby";
+  if (setpoint < AT_MIN_SETPOINT)                return "Set a setpoint of at least 100 C first";
+  return nullptr;
+}
+
+void autotuneStart() {
+  at = Autotune();
+  at.state    = AT_RUNNING;
+  at.setpoint = setpoint;
+  at.startMs  = millis();
+  at.heating  = temperature < setpoint;
+  snprintf(at.message, sizeof(at.message), "running");
+  resetPid();
+  displayDirty = true;
+  logEvent("Autotune started at %d C", setpoint);
+}
+
+// Called instead of the PID on every sensor reading while tuning
+void autotuneStep(unsigned long now, double error) {
+  lastActivityTime = now;     // keep the station awake while tuning
+  pidInitialized = true;      // lets updateHeater() drive the relay output
+  tipReady = false;
+
+  double t  = temperature;
+  double sp = at.setpoint;
+
+  if (now - at.startMs >= AT_TIMEOUT_MS) {
+    autotuneFinish(AT_FAILED, "timeout: no stable oscillation");
+    return;
+  }
+  if (t > sp + AT_MAX_OVERSHOOT) {
+    autotuneFinish(AT_FAILED, "overshoot too large");
+    return;
+  }
+
+  if (t > at.peak)   at.peak = t;
+  if (t < at.trough) at.trough = t;
+
+  if (at.heating && t > sp + AT_HYSTERESIS) {
+    // Heater-off switch: one full cycle runs from here to the next one
+    at.heating = false;
+    if (at.switches >= 2) {   // the first cycle is a start-up transient
+      at.periodSum += (now - at.lastSwitchMs) / 1000.0;
+      at.ampSum    += (at.peak - at.trough) / 2.0;
+      at.cycles++;
+    }
+    at.switches++;
+    at.lastSwitchMs = now;
+    at.peak = t;
+    at.trough = t;
+
+    if (at.cycles >= AT_CYCLES_MEASURED) {
+      at.pu        = at.periodSum / at.cycles;
+      at.amplitude = at.ampSum / at.cycles;
+      if (!(at.amplitude > 0.2) || at.pu < 1.0) {
+        autotuneFinish(AT_FAILED, "oscillation too small to measure");
+        return;
+      }
+      double d = (AT_OUTPUT_HIGH - AT_OUTPUT_LOW) / 2.0;
+      at.ku = 4.0 * d / (M_PI * at.amplitude);
+      char msg[64];
+      snprintf(msg, sizeof(msg), "Ku=%.2f Pu=%.1fs amplitude=%.1fC", at.ku, at.pu, at.amplitude);
+      autotuneFinish(AT_DONE, msg);
+      return;
+    }
+  } else if (!at.heating && t < sp - AT_HYSTERESIS) {
+    at.heating = true;
+  }
+
+  pidOutput = at.heating ? AT_OUTPUT_HIGH : AT_OUTPUT_LOW;
+  checkRunaway(now, error);
+}
+
 void setPidGains(double kp, double ki, double kd) {
   Kp = kp;
   Ki = ki;   // integral is stored as % output, so changing Ki causes no jump
@@ -875,7 +1039,7 @@ void setPidGains(double kp, double ki, double kd) {
 static_assert(sizeof(AP_PASSWORD) >= 9, "AP_PASSWORD must be at least 8 characters");
 
 constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS = 20000;  // then fall back to access point
-constexpr unsigned long IP_SHOW_MS              = 8000;
+constexpr unsigned long IP_SHOW_MS              = 10000;
 
 WebServer server(80);
 bool          wifiWasConnected = false;
@@ -907,6 +1071,7 @@ void appendJsonString(String &out, const char *s) {
 }
 
 const char *powerStateText() {
+  if (autotuneRunning()) return "autotune";
   if (setpoint == 0 && powerState == POWER_ACTIVE) return "heater off";
   switch (powerState) {
     case POWER_STANDBY:   return "standby";
@@ -928,7 +1093,7 @@ void handleStatus() {
 
   bool tValid = sensorError == SENSOR_OK && latchedFault == FAULT_NONE;
   String out;
-  out.reserve(400);
+  out.reserve(900);
   out += "{\"t\":";      appendNumber(out, tValid ? temperature : NAN, 1);
   out += ",\"sp\":";     out += setpoint;
   out += ",\"asp\":";    out += (powerState == POWER_ACTIVE ? setpoint : activeSetpoint);
@@ -944,7 +1109,31 @@ void handleStatus() {
   out += ",\"max\":";    out += SETPOINT_MAX;
   out += ",\"rssi\":";   out += wifiApMode ? 0 : WiFi.RSSI();
   out += ",\"up\":";     out += millis() / 1000;
-  out += "}";
+
+  // Autotune
+  out += ",\"at\":{\"state\":"; appendJsonString(out, autotuneStateText());
+  out += ",\"msg\":";    appendJsonString(out, at.message);
+  out += ",\"sp\":";     out += at.setpoint;
+  out += ",\"cycles\":"; out += at.cycles;
+  out += ",\"need\":";   out += AT_CYCLES_MEASURED;
+  out += ",\"el\":";     out += autotuneRunning() ? (millis() - at.startMs) / 1000 : 0;
+  if (at.state == AT_DONE) {
+    out += ",\"ku\":";   appendNumber(out, at.ku, 3);
+    out += ",\"pu\":";   appendNumber(out, at.pu, 2);
+    out += ",\"amp\":";  appendNumber(out, at.amplitude, 2);
+    out += ",\"rules\":[";
+    for (size_t i = 0; i < TUNING_RULE_COUNT; i++) {
+      const TuningRule &r = TUNING_RULES[i];
+      if (i) out += ',';
+      out += "{\"name\":"; appendJsonString(out, r.name);
+      out += ",\"kp\":";   appendNumber(out, min(r.p * at.ku, KP_MAX), 3);
+      out += ",\"ki\":";   appendNumber(out, min(r.i * at.ku / at.pu, KI_MAX), 4);
+      out += ",\"kd\":";   appendNumber(out, min(r.d * at.ku * at.pu, KD_MAX), 2);
+      out += '}';
+    }
+    out += ']';
+  }
+  out += "}}";
   server.send(200, "application/json", out);
 }
 
@@ -1044,6 +1233,20 @@ void handlePid() {
   server.send(200, "text/plain", "OK");
 }
 
+void handleAutotuneStart() {
+  if (!checkAuth()) return;
+  const char *err = autotuneStartError();
+  if (err) { server.send(409, "text/plain", err); return; }
+  autotuneStart();
+  server.send(200, "text/plain", "OK");
+}
+
+void handleAutotuneCancel() {
+  if (!checkAuth()) return;
+  autotuneAbort("cancelled from web");
+  server.send(200, "text/plain", "OK");
+}
+
 void setupWifi() {
   WiFi.setHostname(HOSTNAME);
   if (strlen(WIFI_SSID) > 0) {
@@ -1061,12 +1264,16 @@ void setupWifi() {
   server.on("/api/setpoint", HTTP_POST, handleSetpoint);
   server.on("/api/off",      HTTP_POST, handleOff);
   server.on("/api/pid",      HTTP_POST, handlePid);
+  server.on("/api/autotune/start",  HTTP_POST, handleAutotuneStart);
+  server.on("/api/autotune/cancel", HTTP_POST, handleAutotuneCancel);
   server.onNotFound([]() { server.send(404, "text/plain", "Not found"); });
   server.begin();
 }
 
-void showIp(const char *prefix, IPAddress ip) {
-  snprintf(ipText, sizeof(ipText), "%s%s", prefix, ip.toString().c_str());
+void showIp(const char *header, IPAddress ip, const char *footer) {
+  snprintf(ipHeader, sizeof(ipHeader), "%s", header);
+  snprintf(ipAddr,   sizeof(ipAddr),   "%s", ip.toString().c_str());
+  snprintf(ipFooter, sizeof(ipFooter), "%s", footer);
   ipShowUntil = millis() + IP_SHOW_MS;
   displayDirty = true;
 }
@@ -1077,7 +1284,9 @@ void handleWifi(unsigned long now) {
     if (connected && !wifiWasConnected) {
       logEvent("WiFi connected: http://%s  (http://%s.local)",
                WiFi.localIP().toString().c_str(), HOSTNAME);
-      showIp("", WiFi.localIP());
+      if (!wifiEverConnected) {   // full-screen IP only on the first connection
+        showIp("WiFi connected", WiFi.localIP(), "http://" HOSTNAME ".local");
+      }
       wifiEverConnected = true;
       if (!mdnsStarted && MDNS.begin(HOSTNAME)) {
         MDNS.addService("http", "tcp", 80);
@@ -1097,7 +1306,7 @@ void handleWifi(unsigned long now) {
       wifiApMode = true;
       logEvent("WiFi access point '%s' started: http://%s",
                HOSTNAME, WiFi.softAPIP().toString().c_str());
-      showIp("AP ", WiFi.softAPIP());
+      showIp("WiFi access point", WiFi.softAPIP(), "network: " HOSTNAME);
     }
   }
 
@@ -1126,6 +1335,32 @@ void printRightAligned(const char *text, uint8_t size, int16_t y) {
   display.print(text);
 }
 
+// Full-screen WiFi info: header, IP address in large text, footer
+void showIpScreen() {
+  printCentered(ipHeader, 1, 8);
+  // Size 2 fits 10 characters per line: split longer addresses after the
+  // second dot, e.g. "192.168." / "178.123"
+  if (strlen(ipAddr) <= 10) {
+    printCentered(ipAddr, 2, 25);
+  } else {
+    char first[12] = "", *second = ipAddr;
+    int dots = 0;
+    for (char *p = ipAddr; *p; p++) {
+      if (*p == '.' && ++dots == 2) {
+        size_t n = min((size_t)(p - ipAddr + 1), sizeof(first) - 1);
+        memcpy(first, ipAddr, n);
+        first[n] = '\0';
+        second = p + 1;
+        break;
+      }
+    }
+    printCentered(first, 2, 19);
+    printCentered(second, 2, 37);
+  }
+  printCentered(ipFooter, 1, 56);
+  display.display();
+}
+
 void showDisplay() {
   char buf[24];
   display.clearDisplay();
@@ -1147,6 +1382,12 @@ void showDisplay() {
     printCentered(buf, 1, 36);
     printCentered("hold:reset", 2, 46);
     display.display();
+    return;
+  }
+
+  // ---- WiFi screen for a few seconds after WiFi comes up ----
+  if (ipAddr[0] && (long)(ipShowUntil - millis()) > 0) {
+    showIpScreen();
     return;
   }
 
@@ -1182,15 +1423,6 @@ void showDisplay() {
   }
 
   // ---- Bottom row (y 45..60) ----
-  if (ipText[0] && (long)(ipShowUntil - millis()) > 0) {
-    // IP address for a few seconds after WiFi comes up
-    display.setTextSize(1);
-    display.setCursor(1, 49);
-    display.print(ipText);
-    display.display();
-    return;
-  }
-
   display.setTextSize(2);
   display.setCursor(1, 45);
   if (powerState == POWER_STANDBY) {
@@ -1204,7 +1436,13 @@ void showDisplay() {
 
   // Right column (x 88..127)
   if (powerState == POWER_ACTIVE) {
-    if (tipReady) {
+    if (autotuneRunning()) {
+      display.setTextSize(1);
+      display.setCursor(92, 45);
+      display.print("TUNE");
+      snprintf(buf, sizeof(buf), "%u/%u", (unsigned)at.cycles, (unsigned)AT_CYCLES_MEASURED);
+      printRightAligned(buf, 1, 55);
+    } else if (tipReady) {
       display.setTextSize(1);
       display.setCursor(92, 45);
       display.print("RDY");
@@ -1214,7 +1452,7 @@ void showDisplay() {
     }
 
     unsigned long idleMs = millis() - lastActivityTime;
-    if (setpoint > 0 && idleMs < SLEEP_TIMEOUT_MS &&
+    if (!autotuneRunning() && setpoint > 0 && idleMs < SLEEP_TIMEOUT_MS &&
         SLEEP_TIMEOUT_MS - idleMs <= COUNTDOWN_SHOW_MS) {
       snprintf(buf, sizeof(buf), "%lus", (SLEEP_TIMEOUT_MS - idleMs + 999) / 1000);
       printRightAligned(buf, 1, 55);
