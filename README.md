@@ -16,9 +16,17 @@ temperature, and a rotary encoder sets the target.
 - 128×64 SSD1306 OLED: large tip temperature, setpoint, heater-demand bar,
   cold-junction temperature and a "ready" indicator
 - Rotary encoder to set the temperature, push button for quick steps and OFF
-- Automatic standby after 15 minutes without input
-- Setpoint saved in flash, restored at power-up
-- Heater switched off on thermocouple faults (open circuit, out of range)
+- Automatic standby (150 °C) after 15 minutes without input, heater off
+  after a further 30 minutes
+- Setpoint (0–480 °C) saved in flash, restored at power-up
+- Safety:
+  - heater off on any thermocouple fault (open circuit, out of range, missing
+    MAX31856 chip)
+  - latching over-temperature cutoff at 530 °C
+  - thermal-runaway detection: a fault latches if the heater runs near full
+    power and the tip does not warm up
+  - watchdog reset if the firmware hangs
+- Optional mode for tips whose thermocouple is wired in series with the heater
 
 ## Controls
 
@@ -26,8 +34,8 @@ temperature, and a rotary encoder sets the target.
 |---|---|
 | Turn encoder | Setpoint ± 5 °C |
 | Short press | Setpoint + 50 °C |
-| Long press (1 s) | Heater OFF (setpoint 0) |
-| Any input in standby | Wake up and return to the previous setpoint |
+| Long press (1 s) | Heater OFF (setpoint 0), clears a latched fault |
+| Any input in standby / auto-off | Wake up and return to the previous setpoint |
 
 ## Hardware
 
