@@ -7,7 +7,7 @@ temperature, and a rotary encoder sets the target.
 
 | Prototype inside the ST-801 | OLED fitted to the front panel |
 |:---:|:---:|
-| <img src="media/st801-heatup.gif" width="420" alt="Opened ST-801 with the ESP32 controller, OLED and rotary encoder, tip heating up to the setpoint"> | <img src="media/st801-front-panel.gif" width="420" alt="StarTec ST-801 front panel with the OLED display reaching and holding the setpoint"> |
+| <img src="media/st801-heatup.gif" width="370" alt="Opened ST-801 with the ESP32 controller, OLED and rotary encoder, tip heating up to the setpoint"> | <img src="media/st801-front-panel.gif" width="370" alt="StarTec ST-801 front panel with the OLED display reaching and holding the setpoint"> |
 
 ## Features
 
