@@ -108,6 +108,15 @@ To check the result, heat up from cold and solder a large joint while
 watching the chart: little overshoot, a steady hold, and a quick recovery
 after the dip are what you want.
 
+#### Autotune on the real station
+
+<img src="media/autotune-real.png" width="700" alt="Web interface on the real ST-801: autotune runs at 100 °C and 200 °C, then a steady hold at 200 °C with the suggested medium gains">
+
+*Screenshot from the ST-801 itself. The zig-zags at 100 °C and 200 °C are
+autotune runs. At 200 °C it measured Ku 14.2, Pu 8.9 s and a swing of
+±4.5 °C; with the suggested "medium" gains (Kp 4.69, Ki 1.05, Kd 13.9)
+the station then holds 200 °C steadily and reports READY.*
+
 ## Building
 
 Arduino IDE with the Arduino-ESP32 core and these libraries:
