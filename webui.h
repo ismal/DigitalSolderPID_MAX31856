@@ -135,7 +135,9 @@ async function poll(){
     st+=' · up '+fmtUp(s.up);
     $('state').innerHTML=(s.fault?'<span class="fault">'+s.fault+'</span> · ':'')+st;
     $('inSp').max=s.max;
-    if(first){loadPid();$('inSp').value=s.asp;}
+    if(first)loadPid();
+    // keep the setpoint field in step with the station, except while typing in it
+    if(document.activeElement!==$('inSp')) $('inSp').value=s.asp;
     renderAt(s.at);
 
     const h=await (await fetch('/api/history?since='+hseq)).json();
