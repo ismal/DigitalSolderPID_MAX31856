@@ -35,7 +35,7 @@ button.off{background:#b33}
 </div>
 <div class="card">
   <canvas id="chart"></canvas>
-  <div class="muted key">last 10 min<span style="background:#ff8a1f"></span>temperature<span style="background:#4aa8ff"></span>setpoint<span style="background:#444;height:8px"></span>heater output</div>
+  <div class="muted key">last 10 min<span style="background:#ff8a1f"></span>temperature<span style="background:#4aa8ff"></span>setpoint<span style="background:rgba(255,255,255,0.25);height:8px"></span>heater output (0–100 %)</div>
 </div>
 <div class="card row">
   <label>Setpoint °C<input id="inSp" type="number" min="0" step="5"></label>
@@ -125,9 +125,10 @@ function draw(){
     g.strokeStyle='#222';g.beginPath();g.moveTo(L,y(v));g.lineTo(R,y(v));g.stroke();
     g.fillStyle='#777';g.fillText(v,4,y(v)+4);
   }
-  const bw=Math.max(1,(R-L)/HIST);
-  g.fillStyle='#333';
-  hist.forEach((p,i)=>{const hh=p[2]/100*(B-T);if(hh>0)g.fillRect(x(i)-bw,B-hh,bw,hh);});
+  // heater output as a filled area, 0..100 % = full chart height
+  g.fillStyle='rgba(255,255,255,0.12)';g.beginPath();g.moveTo(x(0),B);
+  hist.forEach((p,i)=>g.lineTo(x(i),B-p[2]/100*(B-T)));
+  g.lineTo(x(hist.length-1),B);g.closePath();g.fill();
   const line=(k,col)=>{
     g.strokeStyle=col;g.lineWidth=2;g.beginPath();let pen=false;
     hist.forEach((p,i)=>{

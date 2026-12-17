@@ -74,6 +74,11 @@ its own access point `st801` (password `AP_PASSWORD`) at `http://192.168.4.1`
 until the next power cycle. Without a `secrets.h` the sketch builds without
 WiFi.
 
+<img src="media/web-interface.png" width="700" alt="Web interface: tip temperature, live chart of temperature, setpoint and heater output, setpoint and PID gain controls, event log">
+
+*Screenshot with simulated data: heat-up to 350 °C, a few soldered joints
+(the dips), then 380 °C.*
+
 The page shows the tip temperature, setpoint, heater output and fault status,
 a 10-minute chart and the event log, updated every second. You can set the
 temperature, switch the heater off, and change the PID gains (saved in the
