@@ -66,3 +66,7 @@ Set the thermocouple type in the sketch to match your tip before first use.
 
 This project switches mains-powered heating equipment. Build and use it at your
 own risk, and never leave the station unattended while it is heating.
+
+## License
+
+Released under the [MIT License](LICENSE).
