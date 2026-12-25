@@ -13,8 +13,11 @@
 
 // Password of the station's own access point (used when it cannot join
 // WIFI_SSID within 20 s after power-up). At least 8 characters.
+// The example passwords below are public, so the sketch refuses to compile
+// until you change both of them.
 #define AP_PASSWORD    "change-me-ap"
 
-// Login for the web interface (asked by the browser)
+// Login for the web interface (asked by the browser). It is sent unencrypted
+// over your network: use a password you use nowhere else.
 #define WEB_USER       "admin"
 #define WEB_PASSWORD   "change-me"

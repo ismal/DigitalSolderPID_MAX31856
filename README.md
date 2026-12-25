@@ -21,15 +21,22 @@ temperature, and a rotary encoder sets the target.
 - Rotary encoder to set the temperature, push button for quick steps and OFF
 - Automatic standby (150 °C) after 15 minutes without input, heater off
   after a further 30 minutes
-- Setpoint (0–480 °C) saved in flash, restored at power-up
+- Setpoint (0–480 °C) saved in flash. **At a normal power-up the station
+  resumes heating to it**; see [Restart behaviour](#restart-behaviour)
 - Safety:
   - heater off on any thermocouple fault (open circuit, out of range, missing
-    MAX31856 chip)
+    MAX31856 chip, lost configuration); after 5 s, or three errors within a
+    minute, it stays off until you touch a control
   - latching over-temperature cutoff at 530 °C
-  - thermal-runaway detection: a fault latches if the heater runs near full
-    power and the tip does not warm up
+  - thermal-runaway detection: a fault latches if the tip does not warm up
+    near full power for 20 s, or stays far too cold for the power it gets
+    (checked every 60 s, at any setpoint and gains)
+  - stuck-heater detection: a fault latches if the tip gets hotter while the
+    output is 0 (shorted triac). The firmware cannot cut the power then:
+    unplug the station
   - watchdog reset if the firmware hangs, and the heater stops by itself if
-    the main loop stalls for more than 0.5 s
+    the main loop stalls for more than 0.5 s; the web server runs in its own
+    task, so a slow browser cannot stall it
 - Optional mode for tips whose thermocouple is wired in series with the heater
 
 ## Controls
@@ -39,7 +46,20 @@ temperature, and a rotary encoder sets the target.
 | Turn encoder | Setpoint ± 5 °C |
 | Short press | Setpoint + 50 °C |
 | Long press (1 s) | Heater OFF (setpoint 0), clears a latched fault |
-| Any input in standby / auto-off | Wake up and return to the previous setpoint |
+| Turn or short press in standby / auto-off | Wake up and return to the previous setpoint |
+| Turn or short press during autotune | Cancel autotune, setpoint unchanged |
+
+In standby and auto-off the OLED keeps showing the tip temperature while the
+tip is hot (with `zzz` or `HOT`); once it is below 50 °C, auto-off shows `OFF`.
+
+### Restart behaviour
+
+- After a normal power-up the station heats to the saved setpoint. Set
+  `HEAT_ON_POWER_UP` to 0 in the sketch to always start with the heater off.
+- It starts with the heater **off** and waits for an input if it was in standby
+  or auto-off when the power went, or after a crash, watchdog or brownout reset.
+- A latched fault is stored in flash. It survives a restart and is only cleared
+  with a long press.
 
 ## Hardware
 
@@ -58,6 +78,16 @@ the original LM358 comparator. Because the MOC3041 only switches at a
 zero-crossing, the firmware decides per 20 ms mains cycle whether that cycle's
 pulse reaches the heater (pulse-density modulation from a hardware timer).
 
+The pin numbers suit an **ESP32-C3** or **ESP32-S3**. They do not work on the
+original ESP32, where GPIO 7–10 belong to the flash chip and 1 and 3 to the
+serial port. Some of these pins are strapping pins (C3: GPIO 2, 8, 9; S3: GPIO 0
+and 3): a button or encoder contact that is closed during a reset can stop the
+board from starting. If that happens, turn the knob one click or release the
+button and reset again.
+
+For 60 Hz mains, set `MAINS_HZ` in the sketch to 60; the pulse timing and the
+thermocouple filter follow it.
+
 Fit a pull-down resistor on the heater driver input so the heater stays off
 while the ESP32 is resetting or being flashed.
 
@@ -71,7 +101,8 @@ while the ESP32 is resetting or being flashed.
 
 If the station cannot join your network within 20 s after power-up, it starts
 its own access point `st801` (password `AP_PASSWORD`) at `http://192.168.4.1`
-until the next power cycle. Without a `secrets.h` the sketch builds without
+While nobody is connected to it, it looks for your network again every minute.
+Leave `WIFI_SSID` empty to always use the access point. Without a `secrets.h` the sketch builds without
 WiFi.
 
 <img src="media/web-interface.png" width="700" alt="Web interface: tip temperature, live chart of temperature, setpoint and heater output, setpoint and PID gain controls, event log">
@@ -84,23 +115,30 @@ The page shows the tip temperature, setpoint, heater output and fault status,
 a 10-minute chart and the event log, updated every second. You can set the
 temperature, switch the heater off, and change the PID gains (saved in the
 station). A latched fault can only be cleared with a long press on the station
-itself, not from the web.
+itself, not from the web. The web login is not encrypted, so use the interface
+on a trusted network only. The server handles one browser connection at a time;
+on a weak signal it can take several seconds to respond, so the real OFF switch
+is the long press on the station.
 
 ### PID autotune
 
 The **Start autotune** button tunes the PID at the current setpoint (at least
-100 °C) with the relay method:
+100 °C) with the relay method. Tune at the temperature you normally solder at:
 
 1. The heater is switched fully on below the setpoint and fully off above it
    (±1 °C), so the temperature swings around the setpoint.
 2. After one start-up cycle, three swings are measured: their period *Pu* and
    amplitude *a* give the ultimate gain *Ku* = 4·50 % / (π·*a*).
-3. The page then suggests three gain sets: **gentle**, **medium** and
+3. The heater-on fraction *D* of each swing corrects *Pu* for the derivative
+   gain. The tip heats much faster than it cools, which would otherwise make
+   Kd far too large, especially at low temperatures.
+4. The page then suggests three gain sets: **gentle**, **medium** and
    **fast**. Click **Use** to copy one into the Kp/Ki/Kd fields, then
    **Apply & save**.
 
 It usually takes 2–5 minutes. Turning the knob, pressing the button, changing
-the setpoint or any fault cancels it; it also stops after 10 minutes or if the
+the setpoint or any fault cancels it (knob and button leave the setpoint as it
+was); it also stops after 10 minutes or if the
 temperature overshoots the setpoint by more than 40 °C. The OLED shows
 `TUNE` and the number of measured swings while it runs.
 
@@ -115,18 +153,22 @@ after the dip are what you want.
 *Screenshot from the ST-801 itself. The zig-zags at 100 °C and 200 °C are
 autotune runs. At 200 °C it measured Ku 14.2, Pu 8.9 s and a swing of
 ±4.5 °C; with the suggested "medium" gains (Kp 4.69, Ki 1.05, Kd 13.9)
-the station then holds 200 °C steadily and reports READY.*
+the station then holds 200 °C and reports READY. It was taken with an older
+firmware version: the output spikes with small temperature dips came from
+heater pulses that were lost at some mains phases, which has been fixed, and the
+current version suggests a smaller Kd.*
 
 ## Building
 
-Arduino IDE with the Arduino-ESP32 core and these libraries:
+Arduino IDE with the Arduino-ESP32 core **3.0 or newer** (tested with 4.0.0)
+and these libraries:
 
 - Adafruit SSD1306
 - Adafruit GFX Library
 - Adafruit MAX31856 library
 - Adafruit BusIO
 
-Open `DigitalSolderPID_MAX31856_Claude.ino`, select your ESP32 board and upload.
+Open `DigitalSolderPID_MAX31856_Claude.ino`, select your ESP32-C3 or ESP32-S3 board and upload.
 With WiFi enabled the firmware uses about 92% of the default 1.2 MB app
 partition; select **Tools → Partition Scheme → Huge APP** for more headroom.
 Set the thermocouple type in the sketch to match your tip before first use.

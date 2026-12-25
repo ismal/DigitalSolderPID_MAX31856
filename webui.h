@@ -63,7 +63,8 @@ button.small{padding:4px 10px;font-size:13px;background:#444}
   </div>
   <div class="muted" style="margin-top:6px">Switches the heater fully on and off around the current setpoint and
   measures how the temperature swings (usually 2–5 minutes), then suggests PID gains.
-  Turning the knob or pressing the button on the station cancels it.</div>
+  Tune at the temperature you normally solder at.
+  Turning the knob or pressing the button on the station cancels it without changing the setpoint.</div>
   <div id="atRes"></div>
 </div>
 <div class="card"><div class="muted" style="margin-bottom:6px">Event log</div><div id="log"></div></div>
@@ -71,18 +72,28 @@ button.small{padding:4px 10px;font-size:13px;background:#444}
 <script>
 const $=id=>document.getElementById(id);
 const HIST=600;
-let hist=[],hseq=0,lseq=0,last=null;
+let hist=[],hseq=0,lseq=0,last=null,boot=null;
+let spDirty=false;   // a setpoint has been typed but not sent yet
 
 async function post(url,data){
   try{
-    const r=await fetch(url,{method:'POST',body:new URLSearchParams(data)});
+    const r=await fetch(url,{method:'POST',headers:{'X-ST801':'1'},body:new URLSearchParams(data),signal:AbortSignal.timeout(10000)});
     const t=await r.text();
     if(!r.ok){alert(t);return false;}
     return true;
   }catch(e){alert('Station not reachable');return false;}
 }
-function setSp(){post('/api/setpoint',{sp:$('inSp').value});}
-function heaterOff(){post('/api/off',{});}
+async function setSp(){
+  const v=$('inSp').value.trim();
+  if(v===''){alert('Enter a setpoint first');return;}
+  if(await post('/api/setpoint',{sp:v})&&$('inSp').value.trim()===v)spDirty=false;
+}
+async function heaterOff(){if(await post('/api/off',{}))spDirty=false;}
+$('inSp').addEventListener('input',()=>{spDirty=true;});
+$('inSp').addEventListener('keydown',e=>{
+  if(e.key==='Enter')setSp();
+  if(e.key==='Escape'&&last){spDirty=false;e.target.value=last.asp;}
+});
 function loadPid(){if(last){$('kp').value=last.kp;$('ki').value=last.ki;$('kd').value=last.kd;}}
 async function setPid(){
   if(await post('/api/pid',{kp:$('kp').value,ki:$('ki').value,kd:$('kd').value}))
@@ -123,9 +134,28 @@ function renderAt(a){
 }
 function fmtUp(s){const h=Math.floor(s/3600),m=Math.floor(s/60)%60;return h+'h '+String(m).padStart(2,'0')+'m';}
 
+async function get(url){
+  const r=await fetch(url,{signal:AbortSignal.timeout(8000)});
+  if(!r.ok)throw new Error(r.status===401?'not logged in, reload the page':'station error '+r.status);
+  return r.json();
+}
+// The station restarted: its history and log start again from zero
+function checkBoot(b){
+  if(b===boot)return;
+  if(boot!==null){hist=[];hseq=0;lseq=0;$('log').textContent='';}
+  boot=b;
+}
+function showStale(msg){
+  $('temp').textContent='--';$('out').textContent='--';$('ready').innerHTML='';
+  $('state').textContent=msg+', retrying…';
+  $('chart').style.opacity=.35;
+}
+
 async function poll(){
   try{
-    const s=await (await fetch('/api/status')).json();
+    const s=await get('/api/status');
+    checkBoot(s.b);
+    $('chart').style.opacity=1;
     const first=!last; last=s;
     $('temp').textContent=s.t===null?'--':Math.round(s.t)+' °C';
     $('sp').textContent=s.sp; $('out').textContent=s.out.toFixed(0);
@@ -136,15 +166,18 @@ async function poll(){
     $('state').innerHTML=(s.fault?'<span class="fault">'+s.fault+'</span> · ':'')+st;
     $('inSp').max=s.max;
     if(first)loadPid();
-    // keep the setpoint field in step with the station, except while typing in it
-    if(document.activeElement!==$('inSp')) $('inSp').value=s.asp;
+    // keep the setpoint field in step with the station, except while it holds
+    // a typed value that has not been sent
+    if(!spDirty&&document.activeElement!==$('inSp')) $('inSp').value=s.asp;
     renderAt(s.at);
 
-    const h=await (await fetch('/api/history?since='+hseq)).json();
+    const h=await get('/api/history?since='+hseq);
+    if(h.b!==boot) throw new Error('station restarted');
     if(h.reset) hist=[];
     hist=hist.concat(h.s).slice(-HIST); hseq=h.next;
 
-    const l=await (await fetch('/api/log?since='+lseq)).json();
+    const l=await get('/api/log?since='+lseq);
+    if(l.b!==boot) throw new Error('station restarted');
     const el=$('log');
     if(l.reset) el.textContent='';
     if(l.l.length){
@@ -154,7 +187,7 @@ async function poll(){
     }
     lseq=l.next;
     draw();
-  }catch(e){$('state').textContent='connection lost, retrying…';}
+  }catch(e){showStale(/^(not|station)/.test(e.message)?e.message:'connection lost');}
   setTimeout(poll,1000);
 }
 
