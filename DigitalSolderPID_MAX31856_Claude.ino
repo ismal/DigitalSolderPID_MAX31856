@@ -395,6 +395,90 @@ bool     otaActive = false;
 uint32_t otaBytes  = 0;
 
 // =====================================================
+// FUNCTION DECLARATIONS
+// =====================================================
+// Normally the Arduino IDE generates these, but the tool in IDE 1.8.x misses
+// some of them in this sketch. Add new functions here too.
+void logEvent(const char *fmt, ...);
+void recordHistory();
+void forceHeaterOff();
+void startHeaterTimer();
+void updateHeater();
+bool heaterActive();
+void haltWithMessage(const char *line1, const char *line2, bool displayOk);
+void loadPidGains();
+void configureThermocouple();
+bool thermocoupleConfigOk();
+bool displayPresent();
+const char *resetReasonText(esp_reset_reason_t r);
+void controlLoop();
+bool sampleDue(unsigned long now);
+void saveSetpoint();
+void saveAsleep(bool asleep);
+void applySetpoint(int newSetpoint, const char *source);
+bool registerActivity();
+void enterSleepOff(const char *reason);
+void handlePowerTimeouts();
+void turnOff(bool clearFault, const char *source);
+void handleEncoder(unsigned long now);
+void onShortPress();
+void handleButton(unsigned long now);
+const char *latchedFaultText(LatchedFault f);
+const char *sensorErrorText(SensorError e);
+void latchFault(LatchedFault f);
+void readTemperature(unsigned long now);
+void resetPid();
+void updateControl(unsigned long now);
+void checkRunaway(unsigned long now, double error);
+void checkHeaterStuck(unsigned long now);
+bool autotuneRunning();
+const char *autotuneStateText();
+void autotuneFinish(AutotuneState s, const char *msg);
+void autotuneAbort(const char *reason);
+const char *autotuneStartError();
+void autotuneStart();
+void autotuneStep(unsigned long now, double error);
+void setPidGains(double kp, double ki, double kd);
+void printCentered(const char *text, uint8_t size, int16_t y);
+void printRightAligned(const char *text, uint8_t size, int16_t y);
+void showIpScreen();
+void showDisplay();
+
+#if ENABLE_WIFI
+bool checkAuth();
+bool checkPost();
+void appendNumber(String &out, double v, int digits);
+void appendJsonString(String &out, const char *s);
+const char *powerStateText();
+void handleRoot();
+void handleStatus();
+String statusJson();
+uint32_t firstToSend(uint32_t since, uint32_t count, uint32_t capacity, bool &reset);
+void handleHistory();
+String historyJson(uint32_t since);
+void handleLog();
+String logJson(uint32_t since);
+void handleSetpoint();
+void handleOff();
+bool parseGain(const char *name, double maxValue, double &value);
+void handlePid();
+void handleAutotuneStart();
+void handleAutotuneCancel();
+void confirmFirmware();
+void otaFail(const String &reason);
+bool otaHeaderOk(const uint8_t *b, size_t len);
+void handleUpdateUpload();
+void otaEnd();
+void handleUpdate();
+void startAccessPoint();
+void setupWifi();
+void showIp(const char *header, IPAddress ip, const char *footer);
+void handleWifi();
+void webTask(void *);
+void startWebTask();
+#endif
+
+// =====================================================
 // STATE LOCK
 // =====================================================
 // The web server runs in its own task, so a slow or stalled browser can never
