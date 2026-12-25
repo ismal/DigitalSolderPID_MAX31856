@@ -13,6 +13,8 @@ main{max-width:900px;margin:auto;padding:12px}
 h1{font-size:15px;font-weight:600;color:#888;margin:4px 0 8px}
 .row{display:flex;flex-wrap:wrap;gap:14px;align-items:center}
 .row.fields{align-items:flex-end}
+#idle{flex-basis:100%;color:#fb4;font-size:14px}
+#idle:empty{display:none}
 .fields input,.fields button{height:34px;box-sizing:border-box}
 .big{font-size:60px;font-weight:650;line-height:1;font-variant-numeric:tabular-nums}
 .card{background:#1b1b1b;border-radius:8px;padding:12px;margin:10px 0}
@@ -45,8 +47,9 @@ button.small{padding:4px 10px;font-size:13px;background:#444}
 </div>
 <div class="card row fields">
   <label>Setpoint °C<input id="inSp" type="number" min="0" step="5"></label>
-  <button onclick="setSp()">Set</button>
+  <button id="setBtn" onclick="setSp()">Set</button>
   <button class="off" onclick="heaterOff()">Heater OFF</button>
+  <div id="idle"></div>
 </div>
 <div class="card">
   <div class="row fields">
@@ -75,7 +78,7 @@ button.small{padding:4px 10px;font-size:13px;background:#444}
     <input id="fwFile" type="file" accept=".bin" style="width:auto;max-width:100%">
     <button id="fwBtn" onclick="uploadFw()">Upload</button>
   </div>
-  <div class="muted" id="fwMsg" style="margin-top:6px">The heater is switched off during the update and stays off after it.</div>
+  <div class="muted" id="fwMsg" style="margin-top:6px">The heater is switched off during the update and stays off after it, until you press "Heat up".</div>
 </div>
 <div class="card"><div class="muted" style="margin-bottom:6px">Event log</div><div id="log"></div></div>
 </main>
@@ -182,7 +185,7 @@ function checkBoot(b){
   boot=b;
 }
 function showStale(msg){
-  $('temp').textContent='--';$('out').textContent='--';$('ready').innerHTML='';
+  $('temp').textContent='--';$('out').textContent='--';$('ready').innerHTML='';$('idle').textContent='';
   $('state').textContent=msg+', retrying…';
   $('chart').style.opacity=.35;
 }
@@ -206,6 +209,11 @@ async function poll(){
     // keep the setpoint field in step with the station, except while it holds
     // a typed value that has not been sent
     if(!spDirty&&document.activeElement!==$('inSp')) $('inSp').value=s.asp;
+    // Off or standby: the field holds the remembered setpoint, not the active one
+    const idle=!s.fault&&s.asp>0&&s.asp!==s.sp;
+    $('setBtn').textContent=idle?'Heat up':'Set';
+    $('idle').textContent=!idle?'':(s.sp===0?'Heater is OFF, not heating.':'Standby at '+s.sp+' °C.')+
+      ' Press "Heat up" to go to the temperature above (last used: '+s.asp+' °C).';
     renderAt(s.at);
 
     const h=await get('/api/history?since='+hseq);

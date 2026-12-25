@@ -133,7 +133,8 @@ default one works; **Minimal SPIFFS (1.9MB APP with OTA)** leaves more room.
    `.ino.bin` from the `build` folder in the sketch folder (not the `merged`,
    `bootloader` or `partitions` file) and click **Upload**.
 3. The station switches the heater off, installs the file, restarts and stays
-   off until you touch a control. "Running" on the page shows the build time.
+   off until you press **Heat up** on the page or touch a control on the station.
+   "Running" on the page shows the build time.
 
 If the upload is interrupted, the old firmware keeps running. If the new
 firmware crashes before it has run for 20 s and is reachable over WiFi, the next
