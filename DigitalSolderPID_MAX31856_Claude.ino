@@ -33,6 +33,8 @@
 // Web interface
 //   Copy secrets.example.h to secrets.h and fill in your WiFi network and a
 //   web password. Without secrets.h the station builds without WiFi.
+//   New firmware can be uploaded from the web page (needs a partition scheme
+//   with OTA). The heater stays off during the upload.
 // =====================================================
 
 #include <Wire.h>
@@ -56,6 +58,8 @@
   #include <WiFi.h>
   #include <WebServer.h>
   #include <ESPmDNS.h>
+  #include <Update.h>
+  #include <esp_ota_ops.h>
   #include "webui.h"
 #endif
 
@@ -389,6 +393,10 @@ bool          longPressHandled  = false;
 
 bool displayDirty = true;
 
+// Firmware upload from the web page: heater blocked while active
+bool     otaActive = false;
+uint32_t otaBytes  = 0;
+
 // =====================================================
 // STATE LOCK
 // =====================================================
@@ -537,7 +545,7 @@ void startHeaterTimer() {
 
 // Called every loop(): hands the PID output to the ISR
 void updateHeater() {
-  bool allowed = latchedFault == FAULT_NONE && readingValid &&
+  bool allowed = latchedFault == FAULT_NONE && readingValid && !otaActive &&
                  setpoint > 0 && pidInitialized;
   heaterKeepAlive = HEATER_KEEPALIVE_TICKS;
   if (!allowed) {
@@ -1057,11 +1065,11 @@ void resetPid() {
 }
 
 void updateControl(unsigned long now) {
-  if (latchedFault != FAULT_NONE || !readingValid || setpoint == 0) {
+  if (latchedFault != FAULT_NONE || !readingValid || setpoint == 0 || otaActive) {
     // Keep the PID state through a short run of bad readings; readTemperature()
     // resets it once the error is confirmed.
-    if (latchedFault != FAULT_NONE || setpoint == 0) {
-      autotuneAbort(setpoint == 0 ? "heater switched off" : "fault");
+    if (latchedFault != FAULT_NONE || setpoint == 0 || otaActive) {
+      autotuneAbort(latchedFault != FAULT_NONE ? "fault" : "heater switched off");
       resetPid();
     }
     tipReady = false;
@@ -1444,6 +1452,9 @@ String statusJson() {
   out += ",\"max\":";    out += SETPOINT_MAX;
   out += ",\"rssi\":";   out += wifiApMode ? 0 : WiFi.RSSI();
   out += ",\"up\":";     out += millis() / 1000;
+  out += ",\"fw\":";     appendJsonString(out, __DATE__ " " __TIME__);
+  const esp_partition_t *slot = esp_ota_get_next_update_partition(nullptr);
+  out += ",\"ota\":";    out += slot ? slot->size : 0;   // max firmware size, 0 = no OTA
 
   // Autotune
   out += ",\"at\":{\"state\":"; appendJsonString(out, autotuneStateText());
@@ -1618,6 +1629,108 @@ void handleAutotuneCancel() {
   server.send(200, "text/plain", "OK");
 }
 
+// ---- Firmware upload (OTA) ----
+// The core would accept a new firmware as soon as it starts. Postpone that:
+// if it crashes before confirmFirmware(), the next restart brings the old
+// firmware back.
+extern "C" bool verifyRollbackLater() { return true; }
+
+// Accept a new firmware once it runs and can be reached over the network
+void confirmFirmware() {
+  static bool done = false;
+  if (done || millis() < 20000 || !(wifiWasConnected || wifiApMode)) return;
+  done = true;
+  esp_ota_img_states_t state;
+  if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+      state == ESP_OTA_IMG_PENDING_VERIFY) {
+    esp_ota_mark_app_valid_cancel_rollback();
+    logEvent("New firmware confirmed");
+  }
+}
+
+bool   otaAccepted = false;   // request was allowed to upload
+bool   otaDone     = false;   // image written and verified
+String otaError;
+
+void otaFail(const String &reason) {
+  if (otaError.length() == 0) otaError = reason;
+  Update.abort();
+}
+
+// The first bytes must be an application image for this chip. This rejects a
+// bootloader, a merged image or a file for another ESP32 before it is written.
+bool otaHeaderOk(const uint8_t *b, size_t len) {
+  static const uint8_t appMagic[4] = { 0x32, 0x54, 0xCD, 0xAB };
+  return len >= 36 && b[0] == 0xE9 &&
+         (b[12] | (b[13] << 8)) == CONFIG_IDF_FIRMWARE_CHIP_ID &&
+         memcmp(b + 32, appMagic, sizeof(appMagic)) == 0;
+}
+
+// Called repeatedly while the file comes in, before handleUpdate()
+void handleUpdateUpload() {
+  HTTPUpload &u = server.upload();
+  if (u.status == UPLOAD_FILE_START) {
+    otaDone = false;
+    otaError = "";
+    otaAccepted = server.authenticate(WEB_USER, WEB_PASSWORD) && server.hasHeader("X-ST801");
+    if (!otaAccepted) return;
+    {
+      StateLock lock;
+      otaActive = true;
+      otaBytes = 0;
+      forceHeaterOff();
+      if (setpoint > 0) enterSleepOff("Firmware update");
+      if (setpointDirty) saveSetpoint();
+      displayDirty = true;
+      logEvent("Firmware upload started");
+    }
+    if (!Update.begin()) otaFail(Update.errorString());
+  } else if (!otaAccepted) {
+    return;
+  } else if (u.status == UPLOAD_FILE_WRITE) {
+    if (otaError.length() > 0) return;
+    if (otaBytes == 0 && !otaHeaderOk(u.buf, u.currentSize)) {
+      otaFail("This is not a firmware file for this board");
+    } else if (Update.write(u.buf, u.currentSize) != u.currentSize) {
+      otaFail(Update.errorString());
+    } else {
+      StateLock lock;
+      otaBytes += u.currentSize;
+    }
+  } else if (u.status == UPLOAD_FILE_END) {
+    if (otaError.length() > 0) return;
+    if (otaBytes > 0 && Update.end(true)) otaDone = true;   // verifies the image
+    else otaFail(otaBytes > 0 ? Update.errorString() : "Empty file");
+  } else {                                                  // connection lost
+    otaFail("Upload interrupted");
+    otaEnd();
+  }
+}
+
+// Failed or interrupted: the old firmware keeps running
+void otaEnd() {
+  StateLock lock;
+  otaAccepted = false;
+  otaActive = false;
+  displayDirty = true;
+  logEvent("Firmware upload failed: %s", otaError.c_str());
+}
+
+void handleUpdate() {
+  if (!checkPost()) return;
+  if (!otaAccepted) {
+    server.send(400, "text/plain", "No firmware file received");
+  } else if (!otaDone) {
+    otaEnd();
+    server.send(400, "text/plain", otaError);
+  } else {
+    logEvent("Firmware written, restarting");
+    server.send(200, "text/plain", "OK");
+    delay(500);              // let the reply go out; the heater stays blocked
+    ESP.restart();
+  }
+}
+
 void startAccessPoint() {
   WiFi.disconnect();
   WiFi.setAutoReconnect(false);     // searching would disturb the access point
@@ -1655,6 +1768,7 @@ void setupWifi() {
   server.on("/api/pid",      HTTP_POST, handlePid);
   server.on("/api/autotune/start",  HTTP_POST, handleAutotuneStart);
   server.on("/api/autotune/cancel", HTTP_POST, handleAutotuneCancel);
+  server.on("/api/update",   HTTP_POST, handleUpdate, handleUpdateUpload);
   server.onNotFound([]() { server.send(404, "text/plain", "Not found"); });
   server.begin();
 }
@@ -1724,6 +1838,7 @@ void webTask(void *) {
   for (;;) {
     handleWifi();
     server.handleClient();
+    confirmFirmware();
     delay(2);
   }
 }
@@ -1802,6 +1917,16 @@ void showDisplay() {
     }
     printCentered(buf, 1, 36);
     printCentered(latchedFault == FAULT_STUCK_ON ? "UNPLUG IT!" : "hold:reset", 2, 46);
+    display.display();
+    return;
+  }
+
+  // ---- Firmware upload ----
+  if (otaActive) {
+    printCentered("UPDATE", 2, 11);
+    snprintf(buf, sizeof(buf), "%lu KB", (unsigned long)(otaBytes / 1024));
+    printCentered(buf, 2, 32);
+    printCentered("do not switch off", 1, 54);
     display.display();
     return;
   }

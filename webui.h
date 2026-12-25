@@ -67,6 +67,14 @@ button.small{padding:4px 10px;font-size:13px;background:#444}
   Turning the knob or pressing the button on the station cancels it without changing the setpoint.</div>
   <div id="atRes"></div>
 </div>
+<div class="card">
+  <div class="muted" style="margin-bottom:6px">Firmware update · running: <span id="fw">--</span></div>
+  <div class="row">
+    <input id="fwFile" type="file" accept=".bin" style="width:auto;max-width:100%">
+    <button id="fwBtn" onclick="uploadFw()">Upload</button>
+  </div>
+  <div class="muted" id="fwMsg" style="margin-top:6px">The heater is switched off during the update and stays off after it.</div>
+</div>
 <div class="card"><div class="muted" style="margin-bottom:6px">Event log</div><div id="log"></div></div>
 </main>
 <script>
@@ -134,6 +142,31 @@ function renderAt(a){
 }
 function fmtUp(s){const h=Math.floor(s/3600),m=Math.floor(s/60)%60;return h+'h '+String(m).padStart(2,'0')+'m';}
 
+// ---- firmware upload ----
+let uploading=false,fwSent=false;
+async function uploadFw(){
+  const f=$('fwFile').files[0],msg=t=>{$('fwMsg').textContent=t;};
+  if(uploading)return;
+  if(!f){msg('Choose the firmware .bin file first.');return;}
+  if(!last){msg('Not connected to the station.');return;}
+  if(!last.ota){msg('This flash layout has no room for updates. Upload once over USB with a partition scheme that has OTA.');return;}
+  const b=new Uint8Array(await f.slice(0,36).arrayBuffer());
+  if(b.length<36||b[0]!==0xE9||b[32]!==0x32||b[33]!==0x54||b[34]!==0xCD||b[35]!==0xAB||f.size>last.ota){
+    msg('Wrong file: choose the one ending in .ino.bin (not merged, bootloader or partitions). Maximum size '+Math.floor(last.ota/1024)+' KB.');return;}
+  if(!confirm('Switch the heater off and install '+f.name+'?'))return;
+  uploading=true;$('fwBtn').disabled=true;
+  const done=t=>{uploading=false;$('fwBtn').disabled=false;msg(t);};
+  const x=new XMLHttpRequest(),d=new FormData();d.append('f',f,'firmware.bin');
+  x.open('POST','/api/update');x.setRequestHeader('X-ST801','1');
+  x.upload.onprogress=e=>{if(e.lengthComputable)msg('Uploading '+Math.round(100*e.loaded/e.total)+' % – do not switch the station off');};
+  x.onload=()=>{
+    if(x.status===200){fwSent=true;done('Installed. The station is restarting…');}
+    else done('Update failed: '+x.responseText+'. The old firmware is still running.');
+  };
+  x.onerror=()=>done('Connection lost during the upload. Check "running" above once the station is back.');
+  x.send(d);
+}
+
 async function get(url){
   const r=await fetch(url,{signal:AbortSignal.timeout(8000)});
   if(!r.ok)throw new Error(r.status===401?'not logged in, reload the page':'station error '+r.status);
@@ -142,6 +175,7 @@ async function get(url){
 // The station restarted: its history and log start again from zero
 function checkBoot(b){
   if(b===boot)return;
+  if(boot!==null&&fwSent){location.reload();return;}   // the page itself may be new
   if(boot!==null){hist=[];hseq=0;lseq=0;$('log').textContent='';}
   boot=b;
 }
@@ -152,6 +186,7 @@ function showStale(msg){
 }
 
 async function poll(){
+  if(uploading){setTimeout(poll,1000);return;}   // the station handles one request at a time
   try{
     const s=await get('/api/status');
     checkBoot(s.b);
@@ -164,7 +199,7 @@ async function poll(){
     if(s.rssi) st+=' · WiFi '+s.rssi+' dBm';
     st+=' · up '+fmtUp(s.up);
     $('state').innerHTML=(s.fault?'<span class="fault">'+s.fault+'</span> · ':'')+st;
-    $('inSp').max=s.max;
+    $('inSp').max=s.max; $('fw').textContent=s.fw;
     if(first)loadPid();
     // keep the setpoint field in step with the station, except while it holds
     // a typed value that has not been sent

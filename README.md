@@ -15,6 +15,8 @@ temperature, and a rotary encoder sets the target.
   by a hardware timer, so the heater pulses are spread evenly
 - Web interface over WiFi: live temperature chart, event log, setpoint,
   PID gains and a one-click PID autotune, password protected
+- Firmware updates over WiFi from the web page (OTA), with automatic return to
+  the old firmware if the new one crashes
 - Thermocouple input through a MAX31856 (type E selected in the sketch)
 - 128×64 SSD1306 OLED: large tip temperature, setpoint, heater-demand bar,
   cold-junction temperature and a "ready" indicator
@@ -120,6 +122,28 @@ on a trusted network only. The server handles one browser connection at a time;
 on a weak signal it can take several seconds to respond, so the real OFF switch
 is the long press on the station.
 
+### Firmware update over WiFi
+
+The first upload has to go over USB, with a partition scheme that has OTA. The
+default one works; **Minimal SPIFFS (1.9MB APP with OTA)** leaves more room.
+*Huge APP* has no OTA. After that:
+
+1. In the Arduino IDE choose **Sketch → Export Compiled Binary**, with the same
+   board and partition scheme as before.
+2. On the web page, under **Firmware update**, choose the file ending in
+   `.ino.bin` from the `build` folder in the sketch folder (not the `merged`,
+   `bootloader` or `partitions` file) and click **Upload**.
+3. The station switches the heater off, installs the file, restarts and stays
+   off until you touch a control. "Running" on the page shows the build time.
+
+If the upload is interrupted, the old firmware keeps running. If the new
+firmware crashes before it has run for 20 s and is reachable over WiFi, the next
+restart brings the old one back, so leave the station on for a minute after an
+update. If an update ever goes wrong, USB always works.
+
+The `.bin` file contains your WiFi and web passwords: do not share it. The
+`build` folder is in `.gitignore`.
+
 ### PID autotune
 
 The **Start autotune** button tunes the PID at the current setpoint (at least
@@ -169,8 +193,9 @@ and these libraries:
 - Adafruit BusIO
 
 Open `DigitalSolderPID_MAX31856_Claude.ino`, select your ESP32-C3 or ESP32-S3 board and upload.
-With WiFi enabled the firmware uses about 92% of the default 1.2 MB app
-partition; select **Tools → Partition Scheme → Huge APP** for more headroom.
+With WiFi enabled the firmware uses about 94% of the default 1.2 MB app
+partition; select **Tools → Partition Scheme → Minimal SPIFFS (1.9MB APP with
+OTA)** for more headroom.
 Set the thermocouple type in the sketch to match your tip before first use.
 
 ## Safety
