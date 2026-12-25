@@ -106,7 +106,7 @@ While nobody is connected to it, it looks for your network again every minute.
 Leave `WIFI_SSID` empty to always use the access point. Without a `secrets.h` the sketch builds without
 WiFi.
 
-<img src="media/web-interface.png" width="700" alt="Web interface: tip temperature, live chart of temperature, setpoint and heater output, setpoint and PID gain controls, autotune suggestions, firmware update, event log">
+<img src="media/web-ui.png" width="700" alt="Web interface: tip temperature, live chart of temperature, setpoint and heater output, setpoint and PID gain controls, autotune suggestions, firmware update, event log">
 
 *Screenshot with simulated data: heat-up to 350 °C, a few soldered joints
 (the dips), 380 °C, then an autotune run (the swings at the right) with its
