@@ -12,6 +12,8 @@ body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#eee}
 main{max-width:900px;margin:auto;padding:12px}
 h1{font-size:15px;font-weight:600;color:#888;margin:4px 0 8px}
 .row{display:flex;flex-wrap:wrap;gap:14px;align-items:center}
+.row.fields{align-items:flex-end}
+.fields input,.fields button{height:34px;box-sizing:border-box}
 .big{font-size:60px;font-weight:650;line-height:1;font-variant-numeric:tabular-nums}
 .card{background:#1b1b1b;border-radius:8px;padding:12px;margin:10px 0}
 .muted{color:#999;font-size:13px}
@@ -41,13 +43,13 @@ button.small{padding:4px 10px;font-size:13px;background:#444}
   <canvas id="chart"></canvas>
   <div class="muted key">last 10 min<span style="background:#ff8a1f"></span>temperature<span style="background:#4aa8ff"></span>setpoint<span style="background:rgba(255,255,255,0.25);height:8px"></span>heater output (0–100 %)</div>
 </div>
-<div class="card row">
+<div class="card row fields">
   <label>Setpoint °C<input id="inSp" type="number" min="0" step="5"></label>
   <button onclick="setSp()">Set</button>
   <button class="off" onclick="heaterOff()">Heater OFF</button>
 </div>
 <div class="card">
-  <div class="row">
+  <div class="row fields">
     <label>Kp<input id="kp" type="number" step="0.1" min="0"></label>
     <label>Ki<input id="ki" type="number" step="0.01" min="0"></label>
     <label>Kd<input id="kd" type="number" step="0.1" min="0"></label>
