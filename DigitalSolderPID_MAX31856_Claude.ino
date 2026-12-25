@@ -81,10 +81,6 @@
 //     and restored by the first button press or encoder turn).
 #define HEAT_ON_POWER_UP 1
 
-// Mains frequency (Hz) of the heater supply
-#define MAINS_HZ 50
-static_assert(MAINS_HZ == 50 || MAINS_HZ == 60, "MAINS_HZ must be 50 or 60");
-
 // =====================================================
 // PINS
 // =====================================================
@@ -121,10 +117,10 @@ Adafruit_MAX31856 thermocouple(MAX31856_CS, MAX31856_DI, MAX31856_DO, MAX31856_C
 Adafruit_SPIDevice tcRegisters(MAX31856_CS, MAX31856_CLK, MAX31856_DO, MAX31856_DI,
                                1000000, SPI_BITORDER_MSBFIRST, SPI_MODE1);
 
-// Expected CR0: automatic conversion, open-circuit detection, mains filter.
+// Expected CR0: automatic conversion, open-circuit detection, 50 Hz filter.
 // The one-shot and fault-clear bits clear themselves and are ignored.
 constexpr uint8_t TC_CR0_MASK     = 0xBD;
-constexpr uint8_t TC_CR0_EXPECTED = 0x90 | (MAINS_HZ == 50 ? 0x01 : 0x00);
+constexpr uint8_t TC_CR0_EXPECTED = 0x91;
 
 // =====================================================
 // TEMPERATURE / SETPOINT LIMITS
@@ -235,8 +231,9 @@ constexpr double RATE_FILTER_TAU = 0.50;  // s, rate filter for the D term
 // =====================================================
 // HEATER DRIVE (hardware timer, pulse-density modulation)
 // =====================================================
-constexpr uint32_t TICKS_PER_CYCLE  = 20;                         // timer ticks per mains cycle
-constexpr uint32_t TICK_HZ          = MAINS_HZ * TICKS_PER_CYCLE; // 1000 Hz at 50 Hz mains
+constexpr uint32_t MAINS_CYCLE_MS   = 20;                         // 50 Hz mains
+constexpr uint32_t TICK_HZ          = 1000;
+constexpr uint32_t TICKS_PER_CYCLE  = MAINS_CYCLE_MS * TICK_HZ / 1000;
 // The LED is driven for whole mains cycles. The timer is not synchronised to
 // the mains, so if a cycle boundary falls inside the MOC3041's short firing
 // window an ON cycle can give two pulses, which the PID corrects. Do NOT end
@@ -245,8 +242,8 @@ constexpr uint32_t TICK_HZ          = MAINS_HZ * TICKS_PER_CYCLE; // 1000 Hz at 
 constexpr uint32_t HEATER_KEEPALIVE_TICKS = TICK_HZ / 2;          // heater off if loop() stalls 0.5 s
 
 #if TC_IN_SERIES_WITH_HEATER
-constexpr uint32_t CYCLES_PER_WINDOW = MEASURE_PERIOD_MS * MAINS_HZ / 1000;
-constexpr uint32_t ACTIVE_CYCLES     = (MEASURE_PERIOD_MS - TC_MEASURE_GAP_MS) * MAINS_HZ / 1000;
+constexpr uint32_t CYCLES_PER_WINDOW = MEASURE_PERIOD_MS / MAINS_CYCLE_MS;
+constexpr uint32_t ACTIVE_CYCLES     = (MEASURE_PERIOD_MS - TC_MEASURE_GAP_MS) / MAINS_CYCLE_MS;
 constexpr uint32_t MEASURE_AT_CYCLE  = CYCLES_PER_WINDOW - 3;     // read ~60 ms before the gap ends
 #else
 constexpr uint32_t CYCLES_PER_WINDOW = 1;
@@ -596,8 +593,7 @@ void configureThermocouple() {
   thermocouple.begin();
   thermocouple.setThermocoupleType(TC_TYPE);
   // Before continuous mode: the filter must not be changed while converting
-  thermocouple.setNoiseFilter(MAINS_HZ == 50 ? MAX31856_NOISE_FILTER_50HZ
-                                             : MAX31856_NOISE_FILTER_60HZ);
+  thermocouple.setNoiseFilter(MAX31856_NOISE_FILTER_50HZ);
   thermocouple.setConversionMode(MAX31856_CONTINUOUS);
 }
 

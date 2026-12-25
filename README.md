@@ -87,8 +87,7 @@ and 3): a button or encoder contact that is closed during a reset can stop the
 board from starting. If that happens, turn the knob one click or release the
 button and reset again.
 
-For 60 Hz mains, set `MAINS_HZ` in the sketch to 60; the pulse timing and the
-thermocouple filter follow it.
+The pulse timing and the thermocouple filter are made for 50 Hz mains.
 
 Fit a pull-down resistor on the heater driver input so the heater stays off
 while the ESP32 is resetting or being flashed.
